@@ -39,14 +39,20 @@ export type MachineLocks = {
   releaseSession: (session: string) => Promise<MachineLocksRelease[]>
 }
 
-/** What the band above the prompt draws: the table and the machine's room as this session last measured them. */
-export type MachineLocksBandView = { session: string; at: number; locks: MachineLocksTable; room: { memoryMb: number; cores: number } | null; totalMb: number | null }
+/**
+ * What the band above the prompt draws: the table and the machine's room as this session last measured them.
+ * `usualMs` is how long a slot is usually held, for the resources this session waits on.
+ */
+export type MachineLocksBandView = { session: string; at: number; locks: MachineLocksTable; room: { memoryMb: number; cores: number } | null; totalMb: number | null; usualMs?: Record<string, number> }
+
+/** What the person opened in this session's band: the table, alone or asking which port to release, or whether to free one slot. */
+export type MachineLocksBandOpen = 'table' | 'ports' | { ask: 'release' | 'leave'; resource: string; label: string } | null
 
 declare module 'claude-code' {
   interface EngineInterface {
     machineLocks: MachineLocks
   }
   interface PluginState {
-    'machine-locks': { band: MachineLocksBandView | null }
+    'machine-locks': { band: MachineLocksBandView | null; open: MachineLocksBandOpen }
   }
 }

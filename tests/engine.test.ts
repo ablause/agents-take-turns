@@ -174,3 +174,15 @@ test('the table lives under the home folder, never in a folder other users can w
   expect(sharedDirOf({ MACHINE_LOCKS_DIR: '/d', HOME: '/home/u' })).toBe('/d')
   expect(() => sharedDirOf({})).toThrow('neither MACHINE_LOCKS_DIR nor HOME')
 })
+
+test('a session that waits for two budgeted resources is told its rank for the one it asks', async () => {
+  const m = machine()
+  const measured = (o: Ops): Ops => ({ ...o, run: async (argv, timeoutMs) => (argv[0] === 'sysctl' ? { exitCode: 0, stdout: '{ 2.00 2.00 2.00 }\n16\n34359738368' } : argv[0] === 'memory_pressure' ? { exitCode: 0, stdout: 'free percentage: 21%' } : o.run(argv, timeoutMs)) })
+  const [a, b] = [measured(m.claude('claude-a')), measured(m.claude('claude-b'))]
+  for (const resource of ['sim', 'emulator']) await respond(a, { action: 'define', resource, capacity: 2, memoryGb: 4 })
+  expect(await respond(a, { action: 'acquire', resource: 'sim' })).toStartWith('sim queued, 0 ahead')
+  m.clock.now += 1000
+  expect(await respond(b, { action: 'acquire', resource: 'sim' })).toStartWith('sim queued, 1 ahead')
+  m.clock.now += 1000
+  expect(await respond(a, { action: 'acquire', resource: 'emulator' })).toStartWith('emulator queued, 2 ahead')
+})

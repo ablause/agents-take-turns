@@ -18,7 +18,7 @@ export const resourceNameOf = (resource: string): string => {
   return port === undefined ? resource : `port:${Number(port)}`
 }
 
-const isPort = (resource: string) => {
+export const isPort = (resource: string) => {
   const port = Number(PORT_RESOURCE.exec(resource)?.[1] ?? NaN)
   return port >= 1 && port <= 65_535
 }
@@ -62,12 +62,15 @@ function fill(lock: Lock, now: number): { lock: Lock; promoted: Holder[] } {
   return { lock: { ...lock, holders: [...lock.holders, ...promoted], queue: lock.queue.slice(promoted.length) }, promoted }
 }
 
-export function releaseIn(all: Locks, resource: string, slot: Slot, now: number): { next: Locks; released: Holder[]; promoted: Holder[]; holds: Hold[] } {
+/** Frees the slots that match, held or queued; `onlyQueued` keeps one that was granted meanwhile. */
+export function releaseIn(all: Locks, resource: string, slot: Slot & { onlyQueued?: true }, now: number): { next: Locks; released: Holder[]; promoted: Holder[]; holds: Hold[] } {
   const lock = all[resource]
   if (!lock) return { next: all, released: [], promoted: [], holds: [] }
-  const released = [...lock.holders, ...lock.queue].filter(h => isMatch(h, slot))
-  const holds = lock.holders.filter(h => isMatch(h, slot)).map(h => holdOf(resource, h, now))
-  const { lock: updated, promoted } = fill({ ...lock, holders: lock.holders.filter(h => !isMatch(h, slot)), queue: lock.queue.filter(q => !isMatch(q, slot)) }, now)
+  const kept = lock.holders.filter(h => slot.onlyQueued || !isMatch(h, slot))
+  const freed = lock.holders.filter(h => !kept.includes(h))
+  const released = [...freed, ...lock.queue.filter(q => isMatch(q, slot))]
+  const holds = freed.map(h => holdOf(resource, h, now))
+  const { lock: updated, promoted } = fill({ ...lock, holders: kept, queue: lock.queue.filter(q => !isMatch(q, slot)) }, now)
   // A port taken once would otherwise stay listed forever: a built-in lock back to its default is dropped.
   const next = isBuiltInDefault(resource, updated) ? Object.fromEntries(Object.entries(all).filter(([r]) => r !== resource)) : { ...all, [resource]: updated }
   return { next, released, promoted, holds }
@@ -112,6 +115,19 @@ export function historyStatsOf(history: readonly Hold[]) {
   )
 }
 
+/** Under this many holds a median says nothing of the next one. */
+const USUAL_MIN_HOLDS = 5
+
+/** How long a slot of each of `resources` is usually held: the median, left out where too few holds were recorded. */
+export function usualHoldsOf(history: readonly Hold[], resources: readonly string[]): Record<string, number> {
+  return Object.fromEntries(
+    resources.flatMap(resource => {
+      const helds = history.filter(h => h.resource === resource && h.heldMs > 0).map(h => h.heldMs).sort((x, y) => x - y)
+      return helds.length < USUAL_MIN_HOLDS ? [] : [[resource, percentile(helds, 0.5)]]
+    }),
+  )
+}
+
 // A raised capacity grants the queue at once: a release only ever fills the slots it frees.
 // `scale` and `guard` left undefined keep the lock's own, so a rescale never drops them; null turns them off.
 export function defineIn(all: Locks, resource: string, capacity: number, now: number, scale?: LockScale | null, guard?: Guard | null): { next: Locks; promoted: Holder[] } {
@@ -136,9 +152,9 @@ export const nameOf = (h: Holder) => (h.label ? `${h.name} (${h.label})` : h.nam
 const NAME_LENGTH = 32
 
 /** A name cut to fit in one line; empty when there is none to show. */
-export const shortNameOf = (name: string | undefined): string => {
+export const shortNameOf = (name: string | undefined, length = NAME_LENGTH): string => {
   const letters = [...(name ?? '').replace(/\s+/g, ' ').trim()]
-  return letters.length > NAME_LENGTH ? `${letters.slice(0, NAME_LENGTH - 1).join('').trimEnd()}…` : letters.join('')
+  return letters.length > length ? `${letters.slice(0, length - 1).join('').trimEnd()}…` : letters.join('')
 }
 
 /** What the machine lacks when no holder is what a waiter waits for. */
@@ -241,7 +257,7 @@ export function linuxBudgetOf(loadavg: string, nproc: string, meminfo: string): 
 
 export const LONG_HOLD_MS = 45 * 60_000
 
-const spentOf = (ms: number) => {
+export const spentOf = (ms: number) => {
   const minutes = Math.floor(ms / 60_000)
   return minutes >= 60 ? `${Math.floor(minutes / 60)} h ${String(minutes % 60).padStart(2, '0')}` : `${minutes} min`
 }

@@ -215,7 +215,7 @@ async function record(o: Ops, holds: Hold[]): Promise<void> {
   await withMutex(o, async () => o.writeShared(HISTORY_KEY, historyWith(await loadHistory(o), holds))).catch(error => o.log(`machine-locks history: ${String(error)}`))
 }
 
-export async function release(o: Ops, resource: string, slot: { session: string; label?: string }): Promise<Release[]> {
+export async function release(o: Ops, resource: string, slot: { session: string; label?: string; onlyQueued?: true }): Promise<Release[]> {
   const now = await o.now()
   const { released, promoted, holds } = await changeLocks(o, all => releaseIn(all, resource, slot, now))
   await record(o, holds)
@@ -367,7 +367,7 @@ const isSlot = (h: Holder, slot: Holder) => h.session === slot.session && (h.lab
 function aheadOf(all: Locks, resource: string, holder: Holder): number {
   const lock = all[resource]
   if (!lock) return -1
-  return lock.scale ? budgetQueueOf(all).findIndex(w => isSlot(w.holder, holder)) : lock.queue.findIndex(q => isSlot(q, holder))
+  return lock.scale ? budgetQueueOf(all).findIndex(w => w.resource === resource && isSlot(w.holder, holder)) : lock.queue.findIndex(q => isSlot(q, holder))
 }
 
 /** Where a waiter stands and what it waits for, in the words of every answer. */
