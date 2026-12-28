@@ -10,13 +10,13 @@ function machine() {
   const clock = { now: 1_000_000, onSleep: async () => {} }
   const running = new Set<number>()
   /** How the next `ps` ends in place of answering, as `execFile` reports it. */
-  const probe: { failure?: { error: object; stdout: string } } = {}
+  const probe: { failure?: { error: object; stdout: string; stderr?: string } } = {}
   let mutex = false
   const run = async (argv: string[]): Promise<Run> => {
     if (argv[0] === 'mkdir') return mutex ? { exitCode: 1, stdout: '' } : ((mutex = true), { exitCode: 0, stdout: '' })
     if (argv[0] === 'rmdir') return (mutex = false), { exitCode: 0, stdout: '' }
     if (argv[0] === 'ps') {
-      if (probe.failure) return resultOf(probe.failure.error, probe.failure.stdout)
+      if (probe.failure) return resultOf(probe.failure.error, probe.failure.stdout, probe.failure.stderr)
       const alive = (argv[argv.length - 1] ?? '').split(',').map(Number).filter(pid => running.has(pid))
       return { exitCode: alive.length ? 0 : 1, stdout: alive.map(pid => `${pid}\n`).join('') }
     }
@@ -139,20 +139,22 @@ test('a Codex holder whose process is gone is freed once someone waits, and a li
   expect(await respond(a, { action: 'release', resource: 'db', holder: 'codex:41' })).toBe('db released, granted to claude-a')
 })
 
-const UNRUN = [
+const UNRUN: { how: string; error: object; stdout: string; stderr?: string }[] = [
   { how: 'timed out', error: { killed: true, code: null, signal: 'SIGTERM' }, stdout: '' },
   { how: 'timed out after part of its answer', error: { killed: true, code: null, signal: 'SIGTERM' }, stdout: '42\n' },
   { how: 'timed out yet exited with a code', error: { killed: true, code: 1, signal: null }, stdout: '' },
   { how: 'is missing', error: { code: 'ENOENT' }, stdout: '' },
+  { how: 'exits with another code', error: { killed: false, code: 2, signal: null }, stdout: '' },
+  { how: 'exits 1 with an error', error: { killed: false, code: 1, signal: null }, stdout: '', stderr: 'ps: unrecognized option: p\n' },
 ]
 
-for (const { how, error, stdout } of UNRUN) {
+for (const { how, error, stdout, stderr } of UNRUN) {
   test(`a live Codex holder keeps its slot when ps ${how}`, async () => {
     const m = machine()
     const a = m.claude('claude-a')
     await respond(m.codex(41), { action: 'acquire', resource: 'port:8081' })
     await respond(a, { action: 'acquire', resource: 'port:8081' })
-    m.probe.failure = { error, stdout }
+    m.probe.failure = { error, stdout, stderr }
     await sweep(a)
     expect(await respond(a, { action: 'release', resource: 'port:8081', holder: 'codex:41' })).toContain('still running')
     const table = (await a.readShared('locks')) as Record<string, { holders: { session: string }[] }>
@@ -169,6 +171,14 @@ test('a ps that ran and found no process exits with a code, and frees the gone h
   await sweep(a)
   const table = (await a.readShared('locks')) as Record<string, { holders: { session: string }[] }>
   expect(table['port:8081']?.holders.map(h => h.session)).toEqual(['claude-a'])
+})
+
+test('a ps that lists the live processes frees the gone holder, whatever else it warns of', async () => {
+  const m = machine()
+  const a = m.claude('claude-a')
+  await respond(m.codex(41), { action: 'acquire', resource: 'port:8081' })
+  m.probe.failure = { error: { code: 0 }, stdout: '42\n', stderr: 'warning: a library could not be preloaded\n' }
+  expect(await respond(a, { action: 'release', resource: 'port:8081', holder: 'codex:41' })).toBe('port:8081 released')
 })
 
 test('a mkdir that could not run is tried again, and the table changes under the mutex', async () => {

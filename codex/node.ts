@@ -7,9 +7,9 @@ import { resultOf } from './result'
 
 export const run: Ops['run'] = (argv, timeoutMs) =>
   new Promise<Run>((resolve, reject) =>
-    execFile(argv[0] ?? '', argv.slice(1), { timeout: timeoutMs }, (error, stdout) => {
+    execFile(argv[0] ?? '', argv.slice(1), { timeout: timeoutMs }, (error, stdout, stderr) => {
       try {
-        resolve(resultOf(error, String(stdout ?? '')))
+        resolve(resultOf(error, String(stdout ?? ''), String(stderr ?? '')))
       } catch (failure) {
         reject(failure)
       }

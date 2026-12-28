@@ -28,7 +28,7 @@ import {
 import { HEAVY_RESOURCE } from './heavy'
 import type { AgentRow, Budget, Shortage } from './table'
 
-export type Run = { exitCode: number; stdout: string }
+export type Run = { exitCode: number; stdout: string; stderr?: string }
 
 /**
  * What the lock engine needs of its host: Claude Code's `$` in the mod, or a Node process in the Codex MCP server.
@@ -167,8 +167,9 @@ export async function claudeAgentsVia(run: Ops['run']): Promise<AgentRow[] | nul
 async function alivePids(o: Ops, pids: readonly number[]): Promise<Set<number>> {
   if (pids.length === 0) return new Set()
   const ps = await runOrNull(o, ['ps', '-o', 'pid=', '-p', pids.join(',')])
-  // ps exits 1 when none of them runs, and prints nothing.
-  return ps ? alivePidsOf(ps.stdout) : new Set(pids)
+  // ps exits 1 when none of them runs, and prints nothing. Any other failure says nothing of them: they count as alive.
+  const isAnswer = ps && (ps.exitCode === 0 || (ps.exitCode === 1 && !ps.stdout.trim() && !ps.stderr?.trim()))
+  return isAnswer ? alivePidsOf(ps.stdout) : new Set(pids)
 }
 
 const grantText = (o: Ops, resource: string, h: Holder) =>
