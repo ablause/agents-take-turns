@@ -268,10 +268,11 @@ is missing does not load at all, so it would disappear from sessions started wit
 
 ```sh
 claude plugin test .
+node --test codex/*.test.mjs
 ```
 
-The tests import `claude-code/testing`, which only exists under that runner: `bun test` alone cannot
-resolve it.
+The first runs `tests/`, which imports `claude-code/testing`: it only exists under that runner, so `bun test` alone
+cannot resolve it. That runner refuses Node's own modules, so what `codex/` asks of the system is tested by the second.
 
 ## License
 

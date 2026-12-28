@@ -6,15 +6,17 @@ import type { Ops, Run } from '../hooks/engine'
 import { resultOf } from './result'
 
 export const run: Ops['run'] = (argv, timeoutMs) =>
-  new Promise<Run>((resolve, reject) =>
-    execFile(argv[0] ?? '', argv.slice(1), { timeout: timeoutMs }, (error, stdout, stderr) => {
+  new Promise<Run>((resolve, reject) => {
+    const child = execFile(argv[0] ?? '', argv.slice(1), { timeout: timeoutMs }, (error, stdout, stderr) => {
+      // A command that traps the signal of its time limit and exits 0 is no error to `execFile`.
+      if (child.killed) return reject(error ?? new Error(`${argv[0]} timed out after ${timeoutMs} ms`))
       try {
         resolve(resultOf(error, String(stdout ?? ''), String(stderr ?? '')))
       } catch (failure) {
         reject(failure)
       }
-    }),
-  )
+    })
+  })
 
 /** The table's files, the same the Claude Code mod reads: a write lands whole, by a rename. */
 export function nodeFiles(dir = sharedDirOf(process.env)): Pick<Ops, 'readShared' | 'writeShared'> {
