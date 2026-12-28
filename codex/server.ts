@@ -14,27 +14,38 @@ Actions: "list" (every resource with its capacity, holders and queue); "history"
 
 const INSTRUCTIONS = `Before you boot a simulator or emulator, use a shared local database or bind a fixed port, acquire the matching resource through the locks tool, and release it as soon as you are done. Never use a resource while acquire answers queued.`
 
-const pid = await codexPidOf()
-const session = sessionOf(pid)
 const scratch = new Map<string, unknown>()
 
-const ops: Ops = {
+const host: Omit<Ops, 'id' | 'pid'> = {
   get: async key => scratch.get(key),
   set: async (key, value) => void scratch.set(key, value),
   ...nodeFiles(),
   now: async () => Date.now(),
   sleep: ms => new Promise(resolve => setTimeout(resolve, ms)),
-  id: async () => session,
   name: async () => `codex ${basename(process.cwd())}`,
   run,
   log: text => void process.stderr.write(`${text}\n`),
   tool: CODEX_TOOL,
-  pid,
   waitMs: WAIT_MS,
   queued: new Map(),
   // Where the claude CLI is installed, a Claude holder whose session is gone is freed from here too: otherwise only a waiting Claude session would.
   agents: () => claudeAgentsVia(run),
 }
+
+let identified: Promise<Ops & { pid: number }> | undefined
+/**
+ * The host with the session it acts for. One that `ps` could not find is looked for again by the next call: a busy
+ * machine at startup does not cost the session its tool.
+ */
+const opsOf = () =>
+  (identified ??= codexPidOf().then(
+    pid => ({ ...host, id: async () => sessionOf(pid), pid }),
+    error => {
+      identified = undefined
+      throw error
+    },
+  ))
+void opsOf().catch(error => host.log(`agents-take-turns: ${String(error)}`))
 
 type Message = { jsonrpc: '2.0'; id?: number | string; method?: string; params?: Record<string, unknown> }
 
@@ -49,17 +60,19 @@ async function callTool(id: Message['id'], params: Record<string, unknown>): Pro
   let ticks = 0
   calls.set(id, false)
   const ownGrants: string[] = []
-  const callOps: Ops = {
-    ...ops,
+  const perCall = {
     ownGrants,
     isCancelled: () => calls.get(id) === true,
     ...(token === undefined ? {} : { progress: (message: string) => send({ jsonrpc: '2.0', method: 'notifications/progress', params: { progressToken: token, progress: ++ticks, message } }) }),
   }
+  let ops: Ops | undefined
   try {
-    const text = await respond(callOps, (params.arguments ?? {}) as Input)
+    ops = await opsOf()
+    const text = await respond({ ...ops, ...perCall }, (params.arguments ?? {}) as Input)
     if (!calls.get(id)) reply(id, { content: [text, ...ownGrants].map(said => ({ type: 'text', text: said })), isError: false })
   } catch (error) {
-    if (!calls.get(id)) reply(id, { content: [{ type: 'text', text: `agents-take-turns could not answer (${String(error)}). Call "list" to read the table, then ask again.` }], isError: true })
+    const next = ops ? 'Call "list" to read the table, then ask again.' : 'No slot was taken: ask again in a moment.'
+    if (!calls.get(id)) reply(id, { content: [{ type: 'text', text: `agents-take-turns could not answer (${String(error)}). ${next}` }], isError: true })
   } finally {
     calls.delete(id)
   }
@@ -91,7 +104,9 @@ let isClosing = false
 async function close(): Promise<void> {
   if (isClosing) return
   isClosing = true
-  await releaseSession(ops, session).catch(error => ops.log(`agents-take-turns end: ${String(error)}`))
+  // A server that never knew its session took no slot.
+  const ops = await identified?.catch(() => undefined)
+  if (ops) await releaseSession(ops, sessionOf(ops.pid)).catch(error => ops.log(`agents-take-turns end: ${String(error)}`))
   process.exit(0)
 }
 
@@ -101,7 +116,7 @@ createInterface({ input: process.stdin })
     try {
       handle(JSON.parse(line) as Message)
     } catch (error) {
-      ops.log(`agents-take-turns: unreadable message (${String(error)})`)
+      host.log(`agents-take-turns: unreadable message (${String(error)})`)
     }
   })
   .on('close', () => void close())

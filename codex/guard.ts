@@ -14,8 +14,13 @@ async function verdict(): Promise<string | null> {
   const command = input.tool_input?.command
   if (typeof command !== 'string') return null
   const reader = { ...nodeFiles(), get: async () => undefined } as unknown as Ops
-  const session = sessionOf(await codexPidOf())
-  return guardVerdictOf(await loadLocks(reader), command, session, CODEX_TOOL, undefined, false)
+  const all = await loadLocks(reader)
+  const verdictFor = (session: string) => guardVerdictOf(all, command, session, CODEX_TOOL, undefined, false)
+  // What a session without a slot may run, any session may: `ps` only runs for the rest. When it fails, no slot is this session's.
+  const withoutSlot = verdictFor('')
+  if (withoutSlot === null) return null
+  const pid = await codexPidOf().catch(error => void process.stderr.write(`agents-take-turns guard: ${String(error)}\n`))
+  return pid === undefined ? withoutSlot : verdictFor(sessionOf(pid))
 }
 
 try {

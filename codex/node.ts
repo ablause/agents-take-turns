@@ -35,19 +35,39 @@ export function nodeFiles(dir = sharedDirOf(process.env)): Pick<Ops, 'readShared
   }
 }
 
+const PS_TRIES = 3
+
+/** The parent and the name of a running process: a `ps` that does not say is tried again, then throws. */
+async function processAt(pid: number): Promise<{ parent: number; name: string }> {
+  let failure = ''
+  for (let tries = 0; tries < PS_TRIES; tries++) {
+    if (tries > 0) await new Promise(resolve => setTimeout(resolve, 100))
+    try {
+      const ps = await run(['ps', '-o', 'ppid=,comm=', '-p', String(pid)], 2000)
+      const found = /^\s*(\d+)\s+(.+?)\s*$/.exec(ps.stdout)
+      if (ps.exitCode === 0 && found) return { parent: Number(found[1]), name: found[2] ?? '' }
+      failure = ps.stderr?.trim() || `exit ${ps.exitCode}`
+    } catch (error) {
+      failure = String(error)
+    }
+  }
+  throw new Error(`ps could not read process ${pid} (${failure}), so this Codex session cannot be told apart from the others`)
+}
+
 /**
  * The nearest `codex` process above this one: the session the MCP server and the Bash hook both run under, since
  * Codex hands neither of them its session id. It lives as long as the session, which is what a holder's pid stands for.
+ * Throws when `ps` fails: a slot held under a guessed pid is freed while in use, or never. The parent stands in only
+ * once `ps` has shown that nothing above is named codex.
  */
 export async function codexPidOf(from = process.pid): Promise<number> {
   let pid = from
   for (let depth = 0; depth < 16 && pid > 1; depth++) {
-    const ps = await run(['ps', '-o', 'ppid=,comm=', '-p', String(pid)], 2000).catch(() => null)
-    const found = /^\s*(\d+)\s+(.+?)\s*$/.exec(ps?.stdout ?? '')
-    if (!found) break
-    if (pid !== from && /(^|\/)codex[^/]*$/.test(found[2] ?? '')) return pid
-    pid = Number(found[1])
+    const { parent, name } = await processAt(pid)
+    if (pid !== from && /(^|\/)codex[^/]*$/.test(name)) return pid
+    pid = parent
   }
+  if (pid > 1) throw new Error('codex was not found among the nearest processes above, so this Codex session cannot be told apart from the others')
   return process.ppid
 }
 
