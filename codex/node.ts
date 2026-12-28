@@ -48,4 +48,4 @@ export async function codexPidOf(from = process.pid): Promise<number> {
 export const sessionOf = (pid: number) => `codex:${pid}`
 
 /** How Codex names this server's tool to the model. */
-export const CODEX_TOOL = 'the machine-locks `locks` tool'
+export const CODEX_TOOL = 'the agents-take-turns `locks` tool'

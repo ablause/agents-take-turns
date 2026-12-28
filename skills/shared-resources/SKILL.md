@@ -7,7 +7,7 @@ description: Take turns with the other Claude Code sessions of this machine on t
 
 Other Claude Code sessions (worktrees, background agents, sessions started by hand) may run on this machine at
 the same time. A simulator, an emulator or a fixed port can only serve one of them at once. The
-`mcp__machine-locks__locks` tool queues them; when it is listed as a deferred tool, load it through ToolSearch
+`mcp__agents-take-turns__locks` tool queues them; when it is listed as a deferred tool, load it through ToolSearch
 first.
 
 ## The resources

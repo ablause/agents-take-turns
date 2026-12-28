@@ -430,14 +430,14 @@ test('a slot the person releases or leaves is told to the loop that had it, and 
   await respond(a, { action: 'acquire', resource: 'db', label: 'T1' })
   await respond(b, { action: 'acquire', resource: 'db' })
   await releaseByPerson(a, { resource: 'db', label: 'T1' })
-  expect(now).toEqual([expect.stringContaining('[machine-locks] The person released db T1, which this session held. Stop using it now')])
+  expect(now).toEqual([expect.stringContaining('[agents-take-turns] The person released db T1, which this session held. Stop using it now')])
   expect(m.sent).toEqual([{ to: 'claude-b', text: expect.stringContaining('GRANTED db:') }])
   await releaseByPerson(a, { resource: 'db', label: 'T1' })
   expect(now).toHaveLength(1)
 
   await respond(a, { action: 'acquire', resource: 'db' })
   await releaseByPerson(a, { resource: 'db', label: '' })
-  expect(now[1]).toContain('[machine-locks] The person left the line for db: no GRANTED will come. Stop waiting for it')
+  expect(now[1]).toContain('[agents-take-turns] The person left the line for db: no GRANTED will come. Stop waiting for it')
 
   await respond({ ...a, agent: 'w1' }, { action: 'acquire', resource: 'db', label: 'w1' })
   await releaseByPerson(a, { resource: 'db', label: 'w1' })

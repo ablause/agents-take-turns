@@ -246,7 +246,7 @@ test('a command that waited, then ran because the line was turned off, says so t
   const calls = []
   for (const s of [1, 2, 3]) calls.push((await m.bash($, s, 'pnpm test')).call as Promise<{ context?: readonly string[] }>)
   await m.clock.advance(60_000)
-  await $.tool.call({ tool: 'mcp__machine-locks__locks', action: 'define', resource: 'heavy-commands', capacity: 0 } as never)
+  await $.tool.call({ tool: 'mcp__agents-take-turns__locks', action: 'define', resource: 'heavy-commands', capacity: 0 } as never)
   await m.clock.advance(4000)
   m.end('s3')
   expect((await calls[2])?.context?.[0]).toContain('for room on this machine before it started')
@@ -421,7 +421,7 @@ test('capacity 0 turns the line off for every session, the ones already waiting 
   const m = machine(on)
   for (const s of [1, 2, 3]) await m.bash($, s, 'pnpm test')
   expect(m.started).toEqual(['s1', 's2'])
-  await $.tool.call({ tool: 'mcp__machine-locks__locks', action: 'define', resource: 'heavy-commands', capacity: 0 } as never)
+  await $.tool.call({ tool: 'mcp__agents-take-turns__locks', action: 'define', resource: 'heavy-commands', capacity: 0 } as never)
   await m.clock.advance(4000)
   await m.bash($, 4, 'pnpm build')
   expect(m.started).toEqual(['s1', 's2', 's3', 's4'])

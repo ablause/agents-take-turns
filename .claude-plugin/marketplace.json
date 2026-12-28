@@ -1,14 +1,17 @@
 {
-  "name": "machine-locks",
+  "name": "agents-take-turns",
   "owner": {
     "name": "Alexandre Blause"
   },
   "description": "Machine-wide locks that Claude Code sessions queue for",
   "plugins": [
     {
-      "name": "machine-locks",
+      "name": "agents-take-turns",
       "source": "./",
       "description": "Machine-wide locks on exclusive resources (a simulator, a local database, fixed ports, build capacity) that Claude Code sessions queue for, the next in line told GRANTED directly"
     }
-  ]
+  ],
+  "renames": {
+    "machine-locks": "agents-take-turns"
+  }
 }

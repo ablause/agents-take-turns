@@ -70,7 +70,7 @@ export function drawBand($: EngineInterface, e: RenderEvent, model: BandModel, c
 /** The one row of the band sits beside the engine's own mark, not under a blank line. */
 export function flush(column: RenderElement): RenderElement {
   if (column.type !== 'Box') return column
-  const children = (column.children ?? []).map(c => (typeof c === 'object' && c.type === 'Box' && c.props?.key === 'band:machine-locks' ? { ...c, props: { ...c.props, marginTop: 0 } } : c))
+  const children = (column.children ?? []).map(c => (typeof c === 'object' && c.type === 'Box' && c.props?.key === 'band:agents-take-turns' ? { ...c, props: { ...c.props, marginTop: 0 } } : c))
   return { ...column, children }
 }
 

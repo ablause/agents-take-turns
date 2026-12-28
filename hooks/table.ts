@@ -369,14 +369,14 @@ export function guardVerdictOf(all: Locks, command: string, session: string, too
     const isAsShipped = builtInLockOf(resource) !== null && lock.capacity === 1 && !lock.scale && !lock.guard
     const isShared = [...lock.holders, ...lock.queue].some(h => !isOwn(h))
     const forbidden = !isAsShipped || isShared ? matchOf(guard?.forbid, text) : null
-    if (forbidden) return `machine-locks: "${forbidden}" acts on every session's ${resource} at once. Target your own instance by its id instead.`
+    if (forbidden) return `agents-take-turns: "${forbidden}" acts on every session's ${resource} at once. Target your own instance by its id instead.`
     const needed = matchOf(guard?.needs, text)
     if (needed && !lock.holders.some(isOwn)) {
       const waiting = lock.queue.some(isOwn)
       const wait = isWokenByGrant ? `End the turn on "Waiting on ${resource}": a GRANTED message wakes you.` : `Call acquire again through ${tool}: it waits for the slot.`
       return waiting
-        ? `machine-locks: "${needed}" needs a ${resource} slot and this session is still queued for one. ${wait}`
-        : `machine-locks: "${needed}" needs a ${resource} slot. Take one first through ${tool} (action acquire, resource ${resource}, your task as label), then run it again.`
+        ? `agents-take-turns: "${needed}" needs a ${resource} slot and this session is still queued for one. ${wait}`
+        : `agents-take-turns: "${needed}" needs a ${resource} slot. Take one first through ${tool} (action acquire, resource ${resource}, your task as label), then run it again.`
     }
   }
   return null

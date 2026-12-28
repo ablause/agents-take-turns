@@ -107,10 +107,10 @@ const sentBack = new Set<string>()
 export async function gateProblemOf(o: TurnOps, gate: string, call: { run_in_background?: unknown; timeout?: unknown }): Promise<string | null> {
   const pid = await o.pid()
   if (held.has(gate) || !gate.startsWith(`${GATE_PREFIX}${pid}-`))
-    return `machine-locks: not started, this waiting loop belongs to another command. To go on working while this one waits its turn, ${gatedCallOf(`${pid}-${await o.now()}-${++asked}`)}`
+    return `agents-take-turns: not started, this waiting loop belongs to another command. To go on working while this one waits its turn, ${gatedCallOf(`${pid}-${await o.now()}-${++asked}`)}`
   if ((call.run_in_background === true && Number(call.timeout) >= LONGEST_MS) || sentBack.has(gate)) return null
   sentBack.add(gate)
-  return `machine-locks: not started, its time limit could end it before its turn: ${gatedCallOf(gate.slice(GATE_PREFIX.length))}`
+  return `agents-take-turns: not started, its time limit could end it before its turn: ${gatedCallOf(gate.slice(GATE_PREFIX.length))}`
 }
 
 const gatesOf = async (o: TurnOps, start = '') => (await o.run(['sh', '-c', `ls -d ${GATE_PREFIX}${start}* 2>/dev/null; true`], 5000)).stdout.split('\n').filter(f => f.startsWith(GATE_PREFIX))
@@ -213,16 +213,16 @@ async function waitInLine(o: TurnOps, me: Waiting, isAborted: () => boolean, isB
         reason = heavyReasonOf(state, now)
         if (isBackground) {
           await stepOut(o, me.id, now)
-          return { kind: 'handback', text: `machine-locks: not started, there is no room on this machine for "${heavy.name}" yet${reason && `, ${reason}`}. To go on working while it waits its turn, ${gatedCallOf(me.id)}` }
+          return { kind: 'handback', text: `agents-take-turns: not started, there is no room on this machine for "${heavy.name}" yet${reason && `, ${reason}`}. To go on working while it waits its turn, ${gatedCallOf(me.id)}` }
         }
         show(o, me.id, textOf(heavy, Math.max(0, ahead), reason))
       } catch (error) {
-        o.log(`machine-locks heavy: ${String(error)}`)
+        o.log(`agents-take-turns heavy: ${String(error)}`)
         if (now - workedAt > BROKEN_MS) return { kind: 'run', waitedMs: now - start }
       }
       if (now - start > HANDBACK_MS && !gate) {
         await stepOut(o, me.id, now)
-        return { kind: 'handback', text: `machine-locks: this command has not run yet. The machine has been too busy for "${heavy.name}" for ${Math.round((now - start) / 60_000)} minutes${reason && `, ${reason}`}. Run the same command again to go on waiting: it keeps its place in line. Do not split it or run it another way.` }
+        return { kind: 'handback', text: `agents-take-turns: this command has not run yet. The machine has been too busy for "${heavy.name}" for ${Math.round((now - start) / 60_000)} minutes${reason && `, ${reason}`}. Run the same command again to go on waiting: it keeps its place in line. Do not split it or run it another way.` }
       }
       // An interruption rejects the wait under way. Any other failure leaves no way to wait, so the command runs.
       const isPaused = await pause(o, POLL_SECONDS).then(() => true, () => false)
@@ -236,12 +236,12 @@ async function waitInLine(o: TurnOps, me: Waiting, isAborted: () => boolean, isB
   }
 }
 
-const stepOut = (o: TurnOps, id: string, now: number) => changeHeavy(o, state => ({ next: steppedOut(state, id, now) })).catch(error => void o.log(`machine-locks heavy: ${String(error)}`))
+const stepOut = (o: TurnOps, id: string, now: number) => changeHeavy(o, state => ({ next: steppedOut(state, id, now) })).catch(error => void o.log(`agents-take-turns heavy: ${String(error)}`))
 
 /** Frees the place of a command that ended, or of a waiter that gave up. */
 export async function leave(o: TurnOps, id: string): Promise<void> {
   for (let i = 0; i < 5; i++) {
-    const done = await changeHeavy(o, state => ({ next: without(state, id) })).catch(error => void o.log(`machine-locks heavy: ${String(error)}`))
+    const done = await changeHeavy(o, state => ({ next: without(state, id) })).catch(error => void o.log(`agents-take-turns heavy: ${String(error)}`))
     if (done) return
     await pause(o, 1).catch(() => undefined)
   }
@@ -275,7 +275,7 @@ const TOLD_WAIT_MS = 15_000
 /** The answer of a command that waited for its turn, with a line that tells Claude the wait from the command's own time. */
 export function withWaitNote<R extends { deny?: string; context?: readonly string[] }>(ran: R, waitedMs = 0): R {
   if (waitedMs < TOLD_WAIT_MS || ran.deny !== undefined) return ran
-  const note = `machine-locks: this command waited ${Math.round(waitedMs / 1000)} seconds for room on this machine before it started. That wait is not the command's own time, and splitting the command would not shorten it.`
+  const note = `agents-take-turns: this command waited ${Math.round(waitedMs / 1000)} seconds for room on this machine before it started. That wait is not the command's own time, and splitting the command would not shorten it.`
   return { ...ran, context: [...(ran.context ?? []), note] }
 }
 
@@ -287,7 +287,7 @@ export async function runInPlace<R extends { result?: unknown }>(o: TurnOps, id:
     background = backgroundOf(ran)
     return ran
   } finally {
-    await (background ? followBackground(o, id, background.backgroundOutputPath) : leave(o, id)).catch(error => o.log(`machine-locks heavy: ${String(error)}`))
+    await (background ? followBackground(o, id, background.backgroundOutputPath) : leave(o, id)).catch(error => o.log(`agents-take-turns heavy: ${String(error)}`))
   }
 }
 
@@ -322,7 +322,7 @@ export async function runGated<R extends { result?: unknown }>(o: TurnOps, file:
       if (isOver) await leave(o, id)
       else if (shell) await changeHeavy(o, state => ({ next: movedTo(state, id, shell) }))
     }
-    void follow().catch(error => o.log(`machine-locks heavy: ${String(error)}`))
+    void follow().catch(error => o.log(`agents-take-turns heavy: ${String(error)}`))
   }
 }
 
@@ -343,7 +343,7 @@ export async function resumeGates(o: TurnOps): Promise<void> {
     const turn = me ? waitInLine(o, { ...me, gate }, () => false) : Promise.resolve<Turn>({ kind: 'run' })
     void openAt(o, file, turn)
       .then(id => (id !== undefined && gate.shell ? changeHeavy(o, state => ({ next: movedTo(state, id, gate.shell as number) })) : null))
-      .catch(error => o.log(`machine-locks heavy: ${String(error)}`))
+      .catch(error => o.log(`agents-take-turns heavy: ${String(error)}`))
   }
 }
 
