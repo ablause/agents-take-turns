@@ -78,10 +78,15 @@ export type Ops = {
   heavy?: { lock: () => Promise<unknown>; respond: (input: Input) => Promise<string> }
 }
 
-/** Where every host on the machine keeps the table, unless MACHINE_LOCKS_DIR says otherwise: under the user's home, never a folder other users can write. */
+/**
+ * Where every host on the machine keeps the table, unless MACHINE_LOCKS_DIR says otherwise: under the user's home, never a folder other users can write.
+ *
+ * This folder, `MUTEX_DIR`, the gate files of `turn.ts`, `MACHINE_LOCKS_*` and `$.machineLocks` keep the name the mod had
+ * before it became agents-take-turns: sessions still on the old version must share one table with the new ones.
+ */
 export function sharedDirOf(env: Record<string, string | undefined>): string {
   if (env.MACHINE_LOCKS_DIR) return env.MACHINE_LOCKS_DIR
-  if (!env.HOME) throw new Error('machine-locks: neither MACHINE_LOCKS_DIR nor HOME is set, so the table has no folder')
+  if (!env.HOME) throw new Error('agents-take-turns: neither MACHINE_LOCKS_DIR nor HOME is set, so the table has no folder')
   return `${env.HOME}/.local/state/machine-locks`
 }
 
@@ -126,7 +131,7 @@ async function withMutex<T>(o: Ops, body: () => Promise<T>): Promise<T> {
     if (await isMutexStale(o)) await runOrNull(o, ['rmdir', MUTEX_DIR])
     else await o.sleep(20)
   }
-  if (!isHeld) o.log(`machine-locks: ${MUTEX_DIR} not taken, the table changes without it`)
+  if (!isHeld) o.log(`agents-take-turns: ${MUTEX_DIR} not taken, the table changes without it`)
   try {
     return await body()
   } finally {
@@ -179,14 +184,14 @@ async function markUntold(o: Ops, resource: string, h: Holder): Promise<boolean>
 function tellSelf(o: Ops, text: string, onLost?: () => Promise<unknown>): void {
   const send = o.submitNow ?? o.submit
   if (!send) return
-  void send(`[machine-locks] ${text}`)
+  void send(`[agents-take-turns] ${text}`)
     .then(sent => (sent as { drop?: string } | undefined)?.drop, error => String(error))
     .then(lost => {
       if (lost === undefined) return
-      o.log(`machine-locks: not told "${text}" (${lost})`)
+      o.log(`agents-take-turns: not told "${text}" (${lost})`)
       return onLost?.()
     })
-    .catch(error => o.log(`machine-locks: ${String(error)}`))
+    .catch(error => o.log(`agents-take-turns: ${String(error)}`))
 }
 
 /**
@@ -225,7 +230,7 @@ async function grant(o: Ops, resource: string, promoted: Holder[]): Promise<Hold
       granted.push(h)
       continue
     }
-    o.log(`machine-locks: GRANTED ${resource} did not reach ${nameOf(h)}, its slot goes to the next in line`)
+    o.log(`agents-take-turns: GRANTED ${resource} did not reach ${nameOf(h)}, its slot goes to the next in line`)
     const now = await o.now()
     pending.push(...(await changeLocks(o, all => releaseIn(all, resource, { session: h.session, label: h.label ?? '' }, now))).promoted)
   }
@@ -236,7 +241,7 @@ export const loadHistory = async (o: Ops) => ((await o.readShared(HISTORY_KEY)) 
 
 async function record(o: Ops, holds: Hold[]): Promise<void> {
   if (holds.length === 0) return
-  await withMutex(o, async () => o.writeShared(HISTORY_KEY, historyWith(await loadHistory(o), holds))).catch(error => o.log(`machine-locks history: ${String(error)}`))
+  await withMutex(o, async () => o.writeShared(HISTORY_KEY, historyWith(await loadHistory(o), holds))).catch(error => o.log(`agents-take-turns history: ${String(error)}`))
 }
 
 /** Records what a release freed and grants it on. */
@@ -270,7 +275,7 @@ async function tellLost(o: Ops, resource: string, { label, agent }: Holder, isHe
     ? `The person released ${name}, which this session held. Stop using it now`
     : `The person left the line for ${name}: no GRANTED will come. Stop waiting for it`
   const text = `${lost}, and do not acquire it again on your own: if your task still needs it, say so and let them decide.`
-  const isTold = agent && o.sendAgent ? await o.sendAgent(agent, `[machine-locks] ${text}`).catch(() => false) : false
+  const isTold = agent && o.sendAgent ? await o.sendAgent(agent, `[agents-take-turns] ${text}`).catch(() => false) : false
   const slot = { session: await o.id(), name: '', label }
   if (!isTold) tellSelf(o, text, async () => o.unsent?.push({ resource, slot, text }))
 }
@@ -326,7 +331,7 @@ async function freeDead(o: Ops): Promise<void> {
   const rows = o.agents ? await o.agents() : null
   const alive = await alivePids(o, holderPidsOf(all))
   for (const { resource, holder } of deadHoldersOf(all, rows, alive)) {
-    o.log(`machine-locks: ${nameOf(holder)} is gone, its ${resource} slot is released`)
+    o.log(`agents-take-turns: ${nameOf(holder)} is gone, its ${resource} slot is released`)
     await release(o, resource, { session: holder.session, label: holder.label ?? '' })
   }
 }
@@ -365,7 +370,7 @@ async function alertLongHolds(o: Ops, now: number): Promise<void> {
   const kept = Object.fromEntries(Object.entries(alerted).filter(([k]) => current.has(k)))
   await o.set(ALERTED_KEY, { ...kept, ...Object.fromEntries(found.map(f => [f.key, now])) })
   void o.submit(
-    `[machine-locks] This session has held a shared machine slot for long:\n${found.map(f => f.line).join('\n')}\nRelease each one you no longer use through ${o.tool}; when a job still runs under it, keep the slot while the job makes progress, and stop the job only if it is stuck.`,
+    `[agents-take-turns] This session has held a shared machine slot for long:\n${found.map(f => f.line).join('\n')}\nRelease each one you no longer use through ${o.tool}; when a job still runs under it, keep the slot while the job makes progress, and stop the job only if it is stuck.`,
   )
 }
 
@@ -383,7 +388,7 @@ export async function sweep(o: Ops, openLostGate?: () => Promise<void>): Promise
   await tellUnsent(o)
   await alertLongHolds(o, now)
   if (await isDue(o, ADMIT_KEY, ADMIT_MS, now)) {
-    await openLostGate?.().catch(error => o.log(`machine-locks heavy: ${String(error)}`))
+    await openLostGate?.().catch(error => o.log(`agents-take-turns heavy: ${String(error)}`))
     await admit(o)
   }
   if (await isDue(o, SWEEP_KEY, SWEEP_MS, now)) await freeDead(o)

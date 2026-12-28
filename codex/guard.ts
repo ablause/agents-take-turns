@@ -22,5 +22,5 @@ try {
   const reason = await verdict()
   if (reason) process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } }))
 } catch (error) {
-  process.stderr.write(`machine-locks guard: ${String(error)}\n`)
+  process.stderr.write(`agents-take-turns guard: ${String(error)}\n`)
 }

@@ -2,7 +2,7 @@ import type { On } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 
-const TOOL = 'mcp__machine-locks__locks'
+const TOOL = 'mcp__agents-take-turns__locks'
 
 /** Two sessions of one machine: they share the store, and `as` switches which one is calling. */
 function machine(on: On, live: string[] = ['a', 'b', 'c'], sysctl?: { stdout: string; pressure: string }) {
@@ -185,9 +185,9 @@ test('the sweep frees a dead holder someone waits on, and warns a long holder on
   await m.clock.advance(3 * 60_000)
   expect(m.sent.map(s => s.text.split(':')[0])).toEqual(['GRANTED simulator'])
   await m.clock.advance(45 * 60_000)
-  expect(m.prompts.filter(p => p.startsWith('[machine-locks] This session has held'))).toHaveLength(1)
+  expect(m.prompts.filter(p => p.startsWith('[agents-take-turns] This session has held'))).toHaveLength(1)
   await m.clock.advance(3 * 60_000)
-  expect(m.prompts.filter(p => p.startsWith('[machine-locks] This session has held'))).toHaveLength(1)
+  expect(m.prompts.filter(p => p.startsWith('[agents-take-turns] This session has held'))).toHaveLength(1)
 })
 
 test('iOS and Android share the machine: the third device waits until the first two have booted', async ($, on) => {
@@ -322,5 +322,5 @@ test('a call that fails twice still answers, naming the failure', async ($, on) 
   await $.session.start({ cwd: '/w/a', surface: null, isInteractive: false })
   m.outage.reads = 50
   const listed = await call($, { action: 'list' })
-  expect(listed).toContain('machine-locks could not answer, twice (throw')
+  expect(listed).toContain('agents-take-turns could not answer, twice (throw')
 })

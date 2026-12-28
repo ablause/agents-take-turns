@@ -53,6 +53,6 @@ declare module 'claude-code' {
     machineLocks: MachineLocks
   }
   interface PluginState {
-    'machine-locks': { band: MachineLocksBandView | null; open: MachineLocksBandOpen }
+    'agents-take-turns': { band: MachineLocksBandView | null; open: MachineLocksBandOpen }
   }
 }

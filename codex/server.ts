@@ -59,7 +59,7 @@ async function callTool(id: Message['id'], params: Record<string, unknown>): Pro
     const text = await respond(callOps, (params.arguments ?? {}) as Input)
     if (!calls.get(id)) reply(id, { content: [text, ...ownGrants].map(said => ({ type: 'text', text: said })), isError: false })
   } catch (error) {
-    if (!calls.get(id)) reply(id, { content: [{ type: 'text', text: `machine-locks could not answer (${String(error)}). Call "list" to read the table, then ask again.` }], isError: true })
+    if (!calls.get(id)) reply(id, { content: [{ type: 'text', text: `agents-take-turns could not answer (${String(error)}). Call "list" to read the table, then ask again.` }], isError: true })
   } finally {
     calls.delete(id)
   }
@@ -71,7 +71,7 @@ function handle(message: Message): void {
     return reply(id, {
       protocolVersion: typeof params.protocolVersion === 'string' ? params.protocolVersion : '2025-06-18',
       capabilities: { tools: {} },
-      serverInfo: { name: 'machine-locks', version: '0.4.0' },
+      serverInfo: { name: 'agents-take-turns', version: '0.5.0' },
       instructions: INSTRUCTIONS,
     })
   }
@@ -91,7 +91,7 @@ let isClosing = false
 async function close(): Promise<void> {
   if (isClosing) return
   isClosing = true
-  await releaseSession(ops, session).catch(error => ops.log(`machine-locks end: ${String(error)}`))
+  await releaseSession(ops, session).catch(error => ops.log(`agents-take-turns end: ${String(error)}`))
   process.exit(0)
 }
 
@@ -101,7 +101,7 @@ createInterface({ input: process.stdin })
     try {
       handle(JSON.parse(line) as Message)
     } catch (error) {
-      ops.log(`machine-locks: unreadable message (${String(error)})`)
+      ops.log(`agents-take-turns: unreadable message (${String(error)})`)
     }
   })
   .on('close', () => void close())

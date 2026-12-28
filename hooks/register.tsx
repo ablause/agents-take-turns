@@ -12,11 +12,11 @@ import type { BandView, Slot } from './band'
 import { COMMAND, currentOpen, drawBand, drawTable, flush, footerTextOf, tableRowsOf } from './draw'
 import type { BandOpen } from './draw'
 
-const bandView = atom({ plugin: 'machine-locks', key: 'band' } as const, null as BandView | null)
-const bandOpen = atom({ plugin: 'machine-locks', key: 'open' } as const, null as BandOpen)
+const bandView = atom({ plugin: 'agents-take-turns', key: 'band' } as const, null as BandView | null)
+const bandOpen = atom({ plugin: 'agents-take-turns', key: 'open' } as const, null as BandOpen)
 
 const TOOL = 'locks'
-const TOOL_ID = 'mcp__machine-locks__locks'
+const TOOL_ID = 'mcp__agents-take-turns__locks'
 
 const DESCRIPTION = `Exclusive resources shared by every Claude session on this machine (a simulator or device, a local database, fixed ports, build capacity), so two sessions never use one at once.
 Ready without a define: "ios-simulator" and "android-emulator" (one session at a time, Bash refuses their boot commands without a slot) and "port:<number>" for any fixed port, such as "port:8081" for Metro (one session at a time). Acquire one before booting or driving the device, or before starting a server on that port, and release it when done.
@@ -51,7 +51,7 @@ function sharedFilesOf(io: FileIo): Pick<Ops, 'readShared' | 'writeShared'> {
       const file = `${await dirOf()}/${name}.json`
       if (!(await io.exists(file))) return undefined
       const text = await io.read(file)
-      if (typeof text !== 'string') throw new Error(`machine-locks: ${file} is not text`)
+      if (typeof text !== 'string') throw new Error(`agents-take-turns: ${file} is not text`)
       return JSON.parse(text)
     },
     writeShared: async (name, value) => {
@@ -59,7 +59,7 @@ function sharedFilesOf(io: FileIo): Pick<Ops, 'readShared' | 'writeShared'> {
       const tmp = `${file}.${await io.tag()}.tmp`
       await io.write(tmp, JSON.stringify(value))
       const moved = await io.run(['mv', '-f', tmp, file], 2000)
-      if (moved.exitCode !== 0) throw new Error(`machine-locks: ${tmp} could not replace ${file}`)
+      if (moved.exitCode !== 0) throw new Error(`agents-take-turns: ${tmp} could not replace ${file}`)
     },
   }
 }
@@ -136,7 +136,7 @@ async function refreshBand($: EngineInterface, o: Ops): Promise<void> {
 
 function refreshSoon($: EngineInterface): void {
   const o = opsOf($)
-  void refreshBand($, o).catch(error => o.log(`machine-locks band: ${String(error)}`))
+  void refreshBand($, o).catch(error => o.log(`agents-take-turns band: ${String(error)}`))
 }
 
 const answer = (text: string) => ({ result: text }) as never
@@ -180,7 +180,7 @@ async function answerCall($: EngineInterface, e: { agentId?: string }): Promise<
   const heavy = { lock: () => heavyLockOf(turns), respond: (asked: Input) => respondHeavy(turns, asked) }
   const o = { ...opsOf($), ownGrants, heavy, ...(e.agentId ? { agent: e.agentId } : {}) }
   const reply = await respond(o, e.agentId && !input.label ? { ...input, label: e.agentId } : input)
-  await refreshBand($, o).catch(error => o.log(`machine-locks band: ${String(error)}`))
+  await refreshBand($, o).catch(error => o.log(`agents-take-turns band: ${String(error)}`))
   return [reply, ...ownGrants].join('\n')
 }
 
@@ -196,11 +196,11 @@ export const register: Register = on => {
     if (open) {
       const release = (slot: Slot) => show('table').then(() => releaseFromBand($, slot))
       const leave = (slot: Slot) => show('table').then(() => releaseFromBand($, { ...slot, onlyQueued: true }))
-      return flush(stackBands(below, 'machine-locks', drawTable($, e, view, open, site, { show, release, leave })))
+      return flush(stackBands(below, 'agents-take-turns', drawTable($, e, view, open, site, { show, release, leave })))
     }
     const model = bandModelOf(view)
     const band = model && drawBand($, e, model, site.columns, wanted => openTable($, wanted))
-    return band ? flush(stackBands(below, 'machine-locks', band)) : below
+    return band ? flush(stackBands(below, 'agents-take-turns', band)) : below
   })
 
   on('ui.render', { component: 'PromptHint' }, async ($, e, next) => {
@@ -254,7 +254,7 @@ export const register: Register = on => {
       inputSchema: INPUT_SCHEMA,
     })
     const turns = turnOpsOf($)
-    const resume = () => void resumeGates(turns).catch(error => o.log(`machine-locks heavy: ${String(error)}`))
+    const resume = () => void resumeGates(turns).catch(error => o.log(`agents-take-turns heavy: ${String(error)}`))
     resume()
     $.clock.every(ADMIT_MS, () => {
       resume()
@@ -265,10 +265,10 @@ export const register: Register = on => {
       }
       void sweep({ ...o, submitNow }, () => openLostGate(turns))
         .then(() => refreshBand($, o))
-        .catch(error => o.log(`machine-locks sweep: ${String(error)}`))
+        .catch(error => o.log(`agents-take-turns sweep: ${String(error)}`))
     })
-    await refreshBand($, o).catch(error => o.log(`machine-locks band: ${String(error)}`))
-    await $.command.register({ name: COMMAND, description: 'Show who uses the shared resources of this machine and who waits', immediate: true }).catch(error => o.log(`machine-locks command: ${String(error)}`))
+    await refreshBand($, o).catch(error => o.log(`agents-take-turns band: ${String(error)}`))
+    await $.command.register({ name: COMMAND, description: 'Show who uses the shared resources of this machine and who waits', immediate: true }).catch(error => o.log(`agents-take-turns command: ${String(error)}`))
     return started
   })
 
@@ -277,9 +277,9 @@ export const register: Register = on => {
   on('tool.call', { tool: TOOL_ID }, async ($, e) => answer(await answerCall($, e))).catch(async ($, e, next) => {
     const failed = `${next.error.kind}${next.error.message ? `: ${next.error.message}` : ''}`
     try {
-      return answer(`${await answerCall($, e)}\n(machine-locks answered on its second try; the first failed, ${failed})`)
+      return answer(`${await answerCall($, e)}\n(agents-take-turns answered on its second try; the first failed, ${failed})`)
     } catch (error) {
-      return answer(`machine-locks could not answer, twice (${failed}; then ${String(error)}). The table may not have changed: call "list" to read it, then ask again.`)
+      return answer(`agents-take-turns could not answer, twice (${failed}; then ${String(error)}). The table may not have changed: call "list" to read it, then ask again.`)
     }
   })
 
@@ -308,7 +308,7 @@ export const register: Register = on => {
     }
     const turn = await takeTurn(o, { ...ask, isAborted: () => next.signal.aborted, isBackground: call.run_in_background === true })
     if (turn.kind === 'handback') return { deny: turn.text }
-    if (turn.kind === 'aborted') return { deny: `machine-locks: interrupted while "${heavy.name}" waited for room; it did not run` }
+    if (turn.kind === 'aborted') return { deny: `agents-take-turns: interrupted while "${heavy.name}" waited for room; it did not run` }
     return withWaitNote(await (turn.id === undefined ? next(e) : runInPlace(o, turn.id, () => next(e))), turn.waitedMs)
   }).catch(($, e, next) => next(e))
 
@@ -317,7 +317,7 @@ export const register: Register = on => {
   on('session.end', async ($, e, next) => {
     const o = opsOf($)
     if (e.reason === 'prompt_input_exit' || e.reason === 'clear' || e.reason === 'logout') {
-      await releaseSession(o, e.sessionId).catch(error => o.log(`machine-locks end: ${String(error)}`))
+      await releaseSession(o, e.sessionId).catch(error => o.log(`agents-take-turns end: ${String(error)}`))
     }
     return next(e)
   })

@@ -4,7 +4,7 @@ import { bandModelOf, cellsOf, ordinalOf, reasonTextOf, tableOf } from '../hooks
 import { usualHoldsOf } from '../hooks/table'
 import type { MachineLocksBandView, MachineLocksHolder } from '../types'
 
-const TOOL = 'mcp__machine-locks__locks'
+const TOOL = 'mcp__agents-take-turns__locks'
 
 const view = (locks: MachineLocksBandView['locks'], session = 'a'): MachineLocksBandView => ({
   session,
@@ -177,7 +177,7 @@ async function session($: Tester[0], on: Tester[1], locks: MachineLocksBandView[
     return { value: { exitCode: e.argv[0] === 'claude' ? 1 : 0, stdout: e.argv[0] === '/bin/sh' ? '\n/h' : '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
   await $.session.start({ cwd: '/w/a', surface: null, isInteractive: false })
-  const mount = (component: string, props: object) => $.ui.mount({ plugin: 'machine-locks', surface: 'terminal', component, props } as never) as unknown as Promise<Mounted>
+  const mount = (component: string, props: object) => $.ui.mount({ plugin: 'agents-take-turns', surface: 'terminal', component, props } as never) as unknown as Promise<Mounted>
   const band = await mount('AbovePrompt', { hasSurvey: false, isWorking: false, maxRows: 40, bodyColumns: columns })
   const footer = await mount('PromptHint', { tail: 'engine' })
   return {

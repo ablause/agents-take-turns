@@ -1,4 +1,4 @@
-# machine-locks
+# agents-take-turns
 
 Running several Claude Code agents on one machine? Two of them boot the iOS simulator and install over each
 other's app. Two Metro servers fight over port 8081 and one dies on "address already in use". Worktrees
@@ -6,13 +6,13 @@ isolate the code, not the simulator, the emulator or the ports.
 
 And when several of them start their test suites, typechecks or builds in the same minute, the machine freezes.
 
-machine-locks makes parallel agents take turns: the second one waits in line, and starts by itself as soon as
+agents-take-turns makes parallel agents take turns: the second one waits in line, and starts by itself as soon as
 the first one is done. [Codex](#codex) sessions can share the same line.
 
-![A waiting session shows in one row what it waits for, its rank and who holds the place; the footer says what it holds; /locks lists every resource, who uses it and who waits](docs/demo.png)
+![Two Claude Code sessions, one above the other. The first holds the iOS simulator. The second asks for it and shows "Waiting for ios-simulator, 1st in line, login-screen 6m". The first releases it, and the second goes on by itself](docs/demo.gif)
 
 ```sh
-claude plugin install machine-locks --marketplace ablause/machine-locks
+claude plugin install agents-take-turns --marketplace ablause/agents-take-turns
 ```
 
 ## Quickstart: the iOS simulator
@@ -39,7 +39,7 @@ When two worktrees, two background agents or two sessions started by hand want t
 machine (an iOS simulator, an Android emulator, a fixed port, a local database, build capacity), one of them
 waits in line instead of colliding with the other. Every session that loads the mod gets:
 
-- one tool, `mcp__machine-locks__locks`, to acquire and release a resource, and to define new ones;
+- one tool, `mcp__agents-take-turns__locks`, to acquire and release a resource, and to define new ones;
 - a skill, `shared-resources`, that tells Claude to take its turn before it touches the simulator, the
   emulator or a fixed port, and to release it when done;
 - a wake-up: a queued session ends its turn, and the session that frees the slot sends it `GRANTED <resource>`
@@ -62,12 +62,35 @@ free memory.
 ## Install
 
 ```sh
-claude plugin install machine-locks --marketplace ablause/machine-locks
+claude plugin install agents-take-turns --marketplace ablause/agents-take-turns
 ```
 
-This adds the `ablause/machine-locks` marketplace and installs the mod from it. Every session started
+This adds the `ablause/agents-take-turns` marketplace and installs the mod from it. Every session started
 afterwards loads the mod. To work on it from a checkout instead, add the checkout's folder to
 `CLAUDE_CODE_PLUGIN_DIRS` in `~/.claude/settings.json`.
+
+### If you installed it as machine-locks
+
+The mod was called machine-locks before version 0.5.0. Update the marketplace you installed it from, install the mod
+under its new name, then start Claude Code again:
+
+```sh
+claude plugin marketplace update machine-locks
+claude plugin install agents-take-turns@machine-locks
+```
+
+The new name replaces the old one in your settings. If you installed the mod from `ablause/claude-plugins`, the
+marketplace is `ablause` in both commands. Without the second command, the mod can be missing from the sessions you start
+next. Sessions already open keep the old version and wait in the same line as the new ones.
+
+A few things are not carried over:
+
+- a permission rule for `mcp__machine-locks__locks`: write it again for `mcp__agents-take-turns__locks`;
+- a capacity you set for [`heavy-commands`](#heavy-commands): define it again. Until the old sessions are closed, old and
+  new ones also count their heavy commands apart;
+- resources you defined before version 0.4.0, if you never ran 0.4.0: define them again;
+- in Codex, the name of the server in `~/.codex/config.toml`: rename `mcp_servers.machine-locks` to
+  `mcp_servers.agents-take-turns`, so that the guard and the tool go by one name.
 
 ## Use
 
@@ -141,6 +164,8 @@ five holds were recorded). The ports nobody waits for are one count there. `rele
 session's own slots and ask before they act; `hide` closes the table. On a small terminal it says how many rows it
 left out. Without a mouse, `ctrl+x tab` moves to the band, then `tab` and `enter` press its buttons.
 
+![A session waiting for a resource shows it in one row above the prompt, and what it holds in the footer; below, the table that /locks opens lists every resource, who uses it, since when and who waits](docs/demo.png)
+
 ## Heavy commands
 
 Across every session of the machine, whatever the project, Bash holds a heavy command back until the machine has
@@ -189,9 +214,9 @@ and write the table the mod uses, so a Codex session and a Claude Code session q
 together. From a clone of this repository, add to `~/.codex/config.toml`:
 
 ```toml
-[mcp_servers.machine-locks]
+[mcp_servers.agents-take-turns]
 command = "node"
-args = ["/path/to/machine-locks/codex/server.mjs"]
+args = ["/path/to/agents-take-turns/codex/server.mjs"]
 # An acquire waits for its slot inside the call: give it longer than MACHINE_LOCKS_WAIT_SEC (1500 by default).
 tool_timeout_sec = 1800
 default_tools_approval_mode = "approve"
@@ -201,7 +226,7 @@ matcher = "^Bash$"
 
 [[hooks.PreToolUse.hooks]]
 type = "command"
-command = "node /path/to/machine-locks/codex/guard.mjs"
+command = "node /path/to/agents-take-turns/codex/guard.mjs"
 ```
 
 Codex runs a hook only once you have trusted it: review and trust this one in Codex after adding it.
@@ -223,9 +248,10 @@ seconds, sends it the `GRANTED`.
 ## How it works
 
 The table and the history of released slots live in `~/.local/state/machine-locks` (`MACHINE_LOCKS_DIR`
-overrides it), written whole through a rename, so every Claude Code and Codex session on the machine reads the
-same one. Every change holds `/tmp/claude-machine-locks.mutex`, created by `mkdir`; one left by a session killed
-mid-change is taken over after ten seconds. The pure logic (queue, budget, guards, history) is in
+overrides it), the mod's former name, kept so that no session is left with a table of its own. Both are written whole
+through a rename, so every Claude Code and Codex session on the machine reads the same ones. Every change holds
+`/tmp/claude-machine-locks.mutex`, created by `mkdir`; one left by a session killed mid-change is taken over after ten
+seconds. The pure logic (queue, budget, guards, history) is in
 `hooks/table.ts`, the lock engine that runs it against a host in `hooks/engine.ts`; `hooks/register.tsx` wires
 it to Claude Code's tool, hooks and band, and `codex/` to Codex.
 
@@ -235,7 +261,7 @@ runs, `hooks/heavy.ts` decides who starts, and `hooks/turn.ts` waits.
 
 Other mods can read and change the table through `$.machineLocks` (`list`, `release`, `releaseSession`),
 typed by `types/index.d.ts`, for instance to draw the locks on a board or to free a task's slots when its
-worker is gone. Such a mod should not list `machine-locks` under `dependencies`: a plugin whose dependency
+worker is gone. Such a mod should not list `agents-take-turns` under `dependencies`: a plugin whose dependency
 is missing does not load at all, so it would disappear from sessions started without this mod.
 
 ## Development
