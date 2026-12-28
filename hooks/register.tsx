@@ -1,18 +1,19 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
-import { ADMIT_MS, apiOf, claudeAgentsVia, INPUT_SCHEMA, loadLocks, machineBudget, release, releaseSession, respond, sharedDirOf, sweep } from './engine'
+import { ADMIT_MS, apiOf, claudeAgentsVia, INPUT_SCHEMA, loadHistory, loadLocks, machineBudget, releaseByPerson, releaseSession, respond, sharedDirOf, sweep } from './engine'
 import type { Input, Ops } from './engine'
-import { budgetQueueOf, guardVerdictOf, roomOf } from './table'
+import { guardVerdictOf, roomOf, usualHoldsOf } from './table'
 import { HEAVY_RESOURCE } from './heavy'
 import { gatedOf, gateProblemOf, heavyLockOf, heavyWorkOf, openLostGate, resumeGates, runGated, runInPlace, setHeavyCapacity, takeTurn, withWaitNote } from './turn'
 import type { TurnOps } from './turn'
 import { bandModelOf } from './band'
 import { stackBands } from './bands'
-import type { BandModel, BandView, Slot } from './band'
+import type { BandView, Slot } from './band'
+import { COMMAND, currentOpen, drawBand, drawTable, flush, footerTextOf, tableRowsOf } from './draw'
+import type { BandOpen } from './draw'
 
 const bandView = atom({ plugin: 'machine-locks', key: 'band' } as const, null as BandView | null)
-
-type RenderEvent = Parameters<EngineInterface['ui']['resolve']>[0]
+const bandOpen = atom({ plugin: 'machine-locks', key: 'open' } as const, null as BandOpen)
 
 const TOOL = 'locks'
 const TOOL_ID = 'mcp__machine-locks__locks'
@@ -63,6 +64,7 @@ function sharedFilesOf(io: FileIo): Pick<Ops, 'readShared' | 'writeShared'> {
   }
 }
 
+const unsent: NonNullable<Ops['unsent']> = []
 let ownName: { id: string; name: string } | null = null
 
 /** This session's name as `claude agents` lists it, else its folder's: what another session's board shows for its slots. */
@@ -93,6 +95,8 @@ const opsOf = ($: EngineInterface): Ops => {
     send: async (sessionId, text) => (await $.session.send({ to: { sessionId }, text })).isDelivered,
     sendAgent: async (agentId, text) => (await $.session.send({ to: { agentId }, text })).isDelivered,
     submit: text => $.prompt.submit({ text }),
+    submitNow: text => $.prompt.submit({ text, wait: false }),
+    unsent,
     agents: () => claudeAgentsVia(run),
   }
 }
@@ -110,14 +114,29 @@ const turnOpsOf = ($: EngineInterface): TurnOps => {
   }
 }
 
-/** Measures the machine only when the band will draw it: a session with nothing held, queued or waited on spawns nothing. */
+let refreshes = 0
+
+/** Measures the machine only for what shows it: a wait, which may be for memory, or the open table. */
 async function refreshBand($: EngineInterface, o: Ops): Promise<void> {
+  const turn = ++refreshes
   const locks = await loadLocks(o)
   const session = await o.id()
-  const isInvolved = Object.values(locks).some(l => [...l.holders, ...l.queue].some(h => h.session === session)) || budgetQueueOf(locks).length > 0
-  const budget = isInvolved && Object.values(locks).some(l => l.scale) ? await machineBudget(o) : null
+  const isWaiting = Object.values(locks).some(l => l.queue.some(h => h.session === session))
+  const isMeasured = (isWaiting || (await read($, bandOpen)) !== null) && Object.values(locks).some(l => l.scale)
+  const budget = isMeasured ? await machineBudget(o) : null
+  const awaited = Object.entries(locks).flatMap(([resource, l]) => (l.queue.some(h => h.session === session) ? [resource] : []))
+  const usualMs = awaited.length > 0 ? usualHoldsOf(await loadHistory(o).catch(() => []), awaited) : {}
   const now = await o.now()
-  await update($, bandView, () => ({ session, at: now, locks, room: budget ? roomOf(locks, budget, now) : null, totalMb: budget?.totalMb ?? null }))
+  const view: BandView = { session, at: now, locks, room: budget ? roomOf(locks, budget, now) : null, totalMb: budget?.totalMb ?? null, usualMs }
+  // A later refresh read a later table, and measuring may have held this one back behind it.
+  if (turn !== refreshes) return
+  await update($, bandView, () => view)
+  await update($, bandOpen, open => currentOpen(view, open))
+}
+
+function refreshSoon($: EngineInterface): void {
+  const o = opsOf($)
+  void refreshBand($, o).catch(error => o.log(`machine-locks band: ${String(error)}`))
 }
 
 const answer = (text: string) => ({ result: text }) as never
@@ -140,60 +159,16 @@ async function respondHeavy(t: TurnOps, input: Input): Promise<string> {
   return capacity === 0 ? `${HEAVY_RESOURCE} off: heavy commands no longer wait, in every session of this machine` : `${HEAVY_RESOURCE} defined, ${capacity} suites or builds at once`
 }
 
-const ACCENT = '#d97757'
-const WARN = '#f5a524'
-const RULE = '#3e4451'
-const GAUGE_CELLS = 10
-
-const slotName = (s: Slot) => s.label || s.resource
-
-async function releaseFromBand($: EngineInterface, slot: Slot): Promise<void> {
-  const o = opsOf($)
-  await release(o, slot.resource, { session: await o.id(), label: slot.label })
-  await refreshBand($, o)
+/** The table shows the machine's room, which the band measures only for a wait. */
+async function openTable($: EngineInterface, wanted: BandOpen): Promise<void> {
+  await update($, bandOpen, () => wanted)
+  await refreshBand($, opsOf($))
 }
 
-/** One line for the machine and the locks in use, then this session's buttons. */
-function drawBand($: EngineInterface, e: RenderEvent, model: BandModel) {
-  const { Box, Button, Text } = $.ui.resolve(e)
-  const filled = Math.round(model.gauge ? model.gauge.share * GAUGE_CELLS : 0)
-  return (
-    <Box flexDirection="column">
-      <Box flexWrap="wrap" columnGap={3}>
-        <Text dimColor>locks</Text>
-        {model.gauge && (
-          <Text key="gauge">
-            <Text dimColor>machine </Text>
-            <Text color={model.gauge.isFull ? WARN : ACCENT}>{'█'.repeat(filled)}</Text>
-            <Text color={RULE}>{'░'.repeat(GAUGE_CELLS - filled)}</Text>
-            <Text dimColor>{` ${model.gauge.freeGb} GB free of ${model.gauge.usableGb}`}</Text>
-          </Text>
-        )}
-        {model.rows.map(r => (
-          <Text key={`lock-${r.resource}`}>
-            <Text dimColor={!r.isOwn}>{`${r.resource} `}</Text>
-            <Text color={r.held > 0 ? ACCENT : RULE}>{'●'.repeat(Math.min(r.held, r.max))}</Text>
-            <Text color={RULE}>{'○'.repeat(Math.max(0, r.max - r.held))}</Text>
-            {r.holders.length > 0 && <Text dimColor>{` ${r.holders.join(', ')}`}</Text>}
-            {r.queued > 0 && <Text color={WARN}>{` +${r.queued} queued`}</Text>}
-          </Text>
-        ))}
-      </Box>
-      {(model.held.length > 0 || model.queued.length > 0) && (
-        <Box flexWrap="wrap" columnGap={2}>
-          {model.held.map(s => (
-            <Button key={`release-${s.resource}-${s.label}`} label={`Release ${slotName(s)}`} variant="secondary" onPress={() => releaseFromBand($, s)} />
-          ))}
-          {model.queued.map(s => (
-            <Box key={`queued-${s.resource}-${s.label}`} columnGap={1}>
-              <Text color={WARN}>{`queued #${s.position} ${slotName(s)}`}</Text>
-              <Button key={`leave-${s.resource}-${s.label}`} label="Leave the line" variant="secondary" onPress={() => releaseFromBand($, s)} />
-            </Box>
-          ))}
-        </Box>
-      )}
-    </Box>
-  )
+async function releaseFromBand($: EngineInterface, slot: Slot & { onlyQueued?: true }): Promise<void> {
+  const o = opsOf($)
+  await releaseByPerson(o, slot)
+  await refreshBand($, o)
 }
 
 /** The tool's answer to one call, from whichever loop made it. */
@@ -214,8 +189,37 @@ export const register: Register = on => {
     const below = await next(e)
     if (e.props.hasSurvey) return below
     const view = await read($, bandView)
+    if (!view) return below
+    const open = await read($, bandOpen)
+    const show = (wanted: BandOpen) => update($, bandOpen, () => wanted)
+    const site = { columns: e.props.bodyColumns, rows: tableRowsOf(e.props.maxRows, e.viewport?.rows) }
+    if (open) {
+      const release = (slot: Slot) => show('table').then(() => releaseFromBand($, slot))
+      const leave = (slot: Slot) => show('table').then(() => releaseFromBand($, { ...slot, onlyQueued: true }))
+      return flush(stackBands(below, 'machine-locks', drawTable($, e, view, open, site, { show, release, leave })))
+    }
+    const model = bandModelOf(view)
+    const band = model && drawBand($, e, model, site.columns, wanted => openTable($, wanted))
+    return band ? flush(stackBands(below, 'machine-locks', band)) : below
+  })
+
+  on('ui.render', { component: 'PromptHint' }, async ($, e, next) => {
+    const view = await read($, bandView)
     const model = view && bandModelOf(view)
-    return model ? stackBands(below, 'machine-locks', drawBand($, e, model)) : below
+    if (!model || model.held.length === 0) return next(e)
+    return next({ ...e, props: { ...e.props, tail: [e.props.tail, footerTextOf(model)].filter(Boolean).join(' · ') } })
+  }).catch(($, e, next) => next(e))
+
+  // A GRANTED comes from the session that freed the slot, once the table says so: the band stops saying it waits.
+  on('session.receive', async ($, e, next) => {
+    const received = await next(e)
+    if (e.text.includes('GRANTED ')) refreshSoon($)
+    return received
+  }).catch(($, e, next) => next(e))
+
+  on('command.run', { command: COMMAND }, async $ => {
+    await openTable($, 'table')
+    return {}
   })
 
   on('engine.create', async (_$, e, next) => {
@@ -235,6 +239,7 @@ export const register: Register = on => {
       send: async (sessionId, text) => (await built.session.send({ to: { sessionId }, text })).isDelivered,
       sendAgent: async (agentId, text) => (await built.session.send({ to: { agentId }, text })).isDelivered,
       submit: text => built.prompt.submit({ text }),
+      submitNow: text => built.prompt.submit({ text, wait: false }),
       agents: () => claudeAgentsVia(run),
     }
     return { ...built, machineLocks: apiOf(ops) }
@@ -253,11 +258,17 @@ export const register: Register = on => {
     resume()
     $.clock.every(ADMIT_MS, () => {
       resume()
-      void sweep(o, () => openLostGate(turns))
+      // The sweep may go on for seconds after a grant to this session itself: the band does not wait for its end.
+      const submitNow = (text: string) => {
+        refreshSoon($)
+        return $.prompt.submit({ text, wait: false })
+      }
+      void sweep({ ...o, submitNow }, () => openLostGate(turns))
         .then(() => refreshBand($, o))
         .catch(error => o.log(`machine-locks sweep: ${String(error)}`))
     })
     await refreshBand($, o).catch(error => o.log(`machine-locks band: ${String(error)}`))
+    await $.command.register({ name: COMMAND, description: 'Show who uses the shared resources of this machine and who waits', immediate: true }).catch(error => o.log(`machine-locks command: ${String(error)}`))
     return started
   })
 

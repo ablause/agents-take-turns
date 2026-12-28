@@ -3,7 +3,7 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 
 import type { Weight } from '../hooks/commands'
-import { ALONE_WAIT_MS, COUNTED_MS, heavyStateOf, movedTo, processesOf, tryStart, UNSEEN_MS, WARMING_MS, withUsage } from '../hooks/heavy'
+import { ALONE_WAIT_MS, COUNTED_MS, heavyReasonOf, heavyStateOf, movedTo, processesOf, tryStart, UNSEEN_MS, WARMING_MS, withUsage } from '../hooks/heavy'
 import type { HeavyState, Waiting } from '../hooks/heavy'
 import type { Budget } from '../hooks/table'
 
@@ -46,6 +46,20 @@ test('a machine overloaded by something else holds the first command a minute, t
   const { state, pids } = round(empty, [asks(1), asks(2)], 0, overloaded)
   expect(pids).toEqual([])
   expect(round(state, [asks(1), asks(2)], ALONE_WAIT_MS, overloaded).pids).toEqual([1])
+})
+
+test('the line says what runs and since when, or what the machine lacks, to every waiter alike', () => {
+  const two = round(empty, [asks(1), asks(2), asks(3), asks(4)], 0).state
+  expect(heavyReasonOf({ ...two, running: two.running.slice(0, 1) }, 4 * 60_000)).toBe('pnpm test (n1) running for 4 min')
+  expect(heavyReasonOf(two, 4 * 60_000)).toBe('pnpm test (n1) running for 4 min, +1')
+  expect(heavyReasonOf({ ...two, running: two.running.slice(0, 1).map(r => ({ ...r, name: '' })) }, 0)).toBe('pnpm test running for less than 1 min')
+  const reasonAt = (budget: Budget) => heavyReasonOf(round(empty, [asks(1), asks(2)], 0, budget).state, 0)
+  expect(reasonAt({ ...calm, freeMb: 5_000 })).toBe('memory is low')
+  expect(reasonAt({ ...calm, load: 90 })).toBe('the cores are busy')
+  // Beside a running command too, and only until the machine has room again.
+  const short = round(empty, [asks(1), asks(2)], 0, { ...calm, freeMb: 14_000 }).state
+  expect(heavyReasonOf(short, 0)).toBe('memory is low')
+  expect(heavyReasonOf(round(short, [asks(2), asks(3)], 1).state, 1)).toBe('pnpm test (n1) running for less than 1 min, +1')
 })
 
 test('commands start in the order they asked: a cheap one never passes a suite', () => {
@@ -109,9 +123,13 @@ test('process times are read in every form ps writes them', () => {
   expect(processesOf('  1 0 1:02.50 a\n2 1 01:00:01 /b/c d\n3 1 2-00:00:00 e\nnoise').map(p => [p.pid, p.seconds, p.program])).toEqual([[1, 62.5, 'a'], [2, 3601, 'c'], [3, 172_800, 'e']])
 })
 
+let machines = 0
+
 /** Several sessions of one machine on one store: each Bash call is made by the session `as` named, its command ending when the test says. */
 function machine(on: On, atStart?: HeavyState) {
-  const clock = mock.clock(on, { now: 1_000_000 })
+  // The commands a test leaves running free their places once it is over, maybe during the next one: with a clock
+  // of its own, no two tests give a command the same id.
+  const clock = mock.clock(on, { now: atStart ? 1_000_000 : 1_000_000 * (++machines + 1) })
   let heavy: unknown = atStart
   const outage = { isOn: false }
   on('store.get', { key: 'heavy' }, (_$, e, next) => {
@@ -132,7 +150,11 @@ function machine(on: On, atStart?: HeavyState) {
   on('session.start', (_$, e) => ({ cwd: e.cwd }))
   on('tool.register', (_$, e) => ({ value: { tool: e.name } }))
   on('ui.log', () => ({ value: undefined }))
-  on('ui.status', () => ({ value: undefined }) as never)
+  const statuses: (string | undefined)[] = []
+  on('ui.status', (_$, e) => {
+    statuses.push((e as unknown as { text?: string }).text)
+    return { value: undefined } as never
+  })
   on('process.hookEnv', () => ({ value: { CLAUDE_PID: String(pid) } }) as never)
   on('fs.exists', () => ({ value: false }))
   let hasPushHook = false
@@ -165,6 +187,7 @@ function machine(on: On, atStart?: HeavyState) {
     clock,
     dead,
     started,
+    statuses,
     outage,
     gates,
     poll,
@@ -181,6 +204,7 @@ function machine(on: On, atStart?: HeavyState) {
     bash: async ($: Engine, session: number, command: string, isBackground = false, timeout = 7_200_000) => {
       pid = session
       const call = $.tool.run({ tool: 'Bash', command, description: `s${session}`, ...(isBackground ? { run_in_background: true, timeout } : {}) } as never) as Promise<{ deny?: string }>
+      call.catch(() => {})
       await clock.advance(0)
       return { call }
     },
@@ -226,6 +250,17 @@ test('a command that waited, then ran because the line was turned off, says so t
   await m.clock.advance(4000)
   m.end('s3')
   expect((await calls[2])?.context?.[0]).toContain('for room on this machine before it started')
+})
+
+test('the status line and the answer to a background call say what runs and since when', async ($, on) => {
+  const m = machine(on)
+  await m.bash($, 1, 'pnpm test')
+  await m.clock.advance(60_000)
+  for (const s of [2, 3, 4]) await m.bash($, s, 'pnpm test')
+  expect(m.statuses).toContain('pnpm test waits for room on this machine, pnpm test (s1) running for 1 min, +1')
+  expect(m.statuses).toContain('pnpm test waits for room on this machine, 1 ahead, pnpm test (s1) running for 1 min, +1')
+  const refused = (await (await m.bash($, 5, 'pnpm build', true)).call).deny
+  expect(refused).toContain('no room on this machine for "pnpm build" yet, pnpm test (s1) running for 1 min, +1. To go on working')
 })
 
 test('a light command runs at once while the line is full', async ($, on) => {

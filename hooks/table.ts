@@ -18,7 +18,7 @@ export const resourceNameOf = (resource: string): string => {
   return port === undefined ? resource : `port:${Number(port)}`
 }
 
-const isPort = (resource: string) => {
+export const isPort = (resource: string) => {
   const port = Number(PORT_RESOURCE.exec(resource)?.[1] ?? NaN)
   return port >= 1 && port <= 65_535
 }
@@ -62,12 +62,15 @@ function fill(lock: Lock, now: number): { lock: Lock; promoted: Holder[] } {
   return { lock: { ...lock, holders: [...lock.holders, ...promoted], queue: lock.queue.slice(promoted.length) }, promoted }
 }
 
-export function releaseIn(all: Locks, resource: string, slot: Slot, now: number): { next: Locks; released: Holder[]; promoted: Holder[]; holds: Hold[] } {
+/** Frees the slots that match, held or queued; `onlyQueued` keeps one that was granted meanwhile. */
+export function releaseIn(all: Locks, resource: string, slot: Slot & { onlyQueued?: true }, now: number): { next: Locks; released: Holder[]; promoted: Holder[]; holds: Hold[] } {
   const lock = all[resource]
   if (!lock) return { next: all, released: [], promoted: [], holds: [] }
-  const released = [...lock.holders, ...lock.queue].filter(h => isMatch(h, slot))
-  const holds = lock.holders.filter(h => isMatch(h, slot)).map(h => holdOf(resource, h, now))
-  const { lock: updated, promoted } = fill({ ...lock, holders: lock.holders.filter(h => !isMatch(h, slot)), queue: lock.queue.filter(q => !isMatch(q, slot)) }, now)
+  const kept = lock.holders.filter(h => slot.onlyQueued || !isMatch(h, slot))
+  const freed = lock.holders.filter(h => !kept.includes(h))
+  const released = [...freed, ...lock.queue.filter(q => isMatch(q, slot))]
+  const holds = freed.map(h => holdOf(resource, h, now))
+  const { lock: updated, promoted } = fill({ ...lock, holders: kept, queue: lock.queue.filter(q => !isMatch(q, slot)) }, now)
   // A port taken once would otherwise stay listed forever: a built-in lock back to its default is dropped.
   const next = isBuiltInDefault(resource, updated) ? Object.fromEntries(Object.entries(all).filter(([r]) => r !== resource)) : { ...all, [resource]: updated }
   return { next, released, promoted, holds }
@@ -112,6 +115,19 @@ export function historyStatsOf(history: readonly Hold[]) {
   )
 }
 
+/** Under this many holds a median says nothing of the next one. */
+const USUAL_MIN_HOLDS = 5
+
+/** How long a slot of each of `resources` is usually held: the median, left out where too few holds were recorded. */
+export function usualHoldsOf(history: readonly Hold[], resources: readonly string[]): Record<string, number> {
+  return Object.fromEntries(
+    resources.flatMap(resource => {
+      const helds = history.filter(h => h.resource === resource && h.heldMs > 0).map(h => h.heldMs).sort((x, y) => x - y)
+      return helds.length < USUAL_MIN_HOLDS ? [] : [[resource, percentile(helds, 0.5)]]
+    }),
+  )
+}
+
 // A raised capacity grants the queue at once: a release only ever fills the slots it frees.
 // `scale` and `guard` left undefined keep the lock's own, so a rescale never drops them; null turns them off.
 export function defineIn(all: Locks, resource: string, capacity: number, now: number, scale?: LockScale | null, guard?: Guard | null): { next: Locks; promoted: Holder[] } {
@@ -132,6 +148,33 @@ export function removeIn(all: Locks, resource: string, session: string): { next:
 }
 
 export const nameOf = (h: Holder) => (h.label ? `${h.name} (${h.label})` : h.name)
+
+const NAME_LENGTH = 32
+
+/** A name cut to fit in one line; empty when there is none to show. */
+export const shortNameOf = (name: string | undefined, length = NAME_LENGTH): string => {
+  const letters = [...(name ?? '').replace(/\s+/g, ' ').trim()]
+  return letters.length > length ? `${letters.slice(0, length - 1).join('').trimEnd()}…` : letters.join('')
+}
+
+/** What the machine lacks when no holder is what a waiter waits for. */
+export type Shortage = 'memory' | 'cores'
+export const SHORTAGE_TEXT: Record<Shortage, string> = { memory: 'memory is low', cores: 'the cores are busy' }
+
+/** The entry there longest as `textOf` words it, since when, and how many more there are. Empty without any. */
+export function longestText<T extends { since?: number }>(entries: readonly T[], now: number, textOf: (entry: T) => string): string {
+  const [first, ...others] = [...entries].sort((x, y) => (x.since ?? now) - (y.since ?? now))
+  if (!first) return ''
+  const spent = first.since === undefined ? '' : now - first.since < 60_000 ? ' for less than 1 min' : ` for ${spentOf(now - first.since)}`
+  return `${textOf(first)}${spent}${others.length ? `, +${others.length}` : ''}`
+}
+
+/** What a session queued on `lock` waits for: its holders, or what the machine lacks when a budgeted lock has slots left. */
+export function waitReasonOf(lock: Lock | undefined, now: number, session: string, shortage?: Shortage): string {
+  if (!lock) return ''
+  if (lock.scale && lock.holders.length < lock.scale.max) return shortage ? SHORTAGE_TEXT[shortage] : ''
+  return longestText(lock.holders, now, h => `held by ${h.session === session ? 'this session' : shortNameOf(h.name) || 'an unnamed session'}`)
+}
 
 export type Budget = { totalMb: number; freeMb: number; load: number; cores: number }
 
@@ -157,7 +200,8 @@ export function roomOf(all: Locks, budget: Budget, now: number): Room {
   }
 }
 
-const fits = (scale: LockScale, room: Room) => (scale.memoryMb ?? 0) <= room.memoryMb && (scale.cores ?? 0) <= room.cores
+const shortageOf = (scale: LockScale, room: Room): Shortage | undefined =>
+  (scale.memoryMb ?? 0) > room.memoryMb ? 'memory' : (scale.cores ?? 0) > room.cores ? 'cores' : undefined
 
 /** Every session waiting on a budgeted lock, whatever its resource, in the order it asked. */
 export const budgetQueueOf = (all: Locks): { resource: string; holder: Holder }[] =>
@@ -169,8 +213,9 @@ export const budgetQueueOf = (all: Locks): { resource: string; holder: Holder }[
  * Grants the budgeted waiters in the order they asked, across resources, while the machine's room covers each one.
  * The first that does not fit stops the line, so a costly slot is never passed forever by cheaper ones; one whose
  * lock is at its max waits on that lock, not on the machine, and is passed. Without a measure, only the max counts.
+ * `shortage` is what stopped the line.
  */
-export function admitIn(all: Locks, room: Room | null, now: number): { next: Locks; promoted: { resource: string; holder: Holder }[] } {
+export function admitIn(all: Locks, room: Room | null, now: number): { next: Locks; promoted: { resource: string; holder: Holder }[]; shortage?: Shortage } {
   let next = all
   let left = room
   const promoted: { resource: string; holder: Holder }[] = []
@@ -178,7 +223,8 @@ export function admitIn(all: Locks, room: Room | null, now: number): { next: Loc
     const lock = next[resource] as Lock
     const scale = lock.scale as LockScale
     if (lock.holders.length >= scale.max) continue
-    if (left && !fits(scale, left)) break
+    const shortage = left ? shortageOf(scale, left) : undefined
+    if (shortage) return { next, promoted, shortage }
     if (left) left = { memoryMb: left.memoryMb - (scale.memoryMb ?? 0), cores: left.cores - (scale.cores ?? 0) }
     const granted = { ...holder, since: now, waitedMs: holder.since === undefined ? 0 : now - holder.since }
     next = { ...next, [resource]: { ...lock, capacity: scale.max, holders: [...lock.holders, granted], queue: lock.queue.filter(q => !isSame(q, holder)) } }
@@ -211,7 +257,7 @@ export function linuxBudgetOf(loadavg: string, nproc: string, meminfo: string): 
 
 export const LONG_HOLD_MS = 45 * 60_000
 
-const spentOf = (ms: number) => {
+export const spentOf = (ms: number) => {
   const minutes = Math.floor(ms / 60_000)
   return minutes >= 60 ? `${Math.floor(minutes / 60)} h ${String(minutes % 60).padStart(2, '0')}` : `${minutes} min`
 }

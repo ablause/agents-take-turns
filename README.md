@@ -9,7 +9,7 @@ And when several of them start their test suites, typechecks or builds in the sa
 machine-locks makes parallel agents take turns: the second one waits in line, and starts by itself as soon as
 the first one is done. [Codex](#codex) sessions can share the same line.
 
-![Two Claude Code sessions ask for the iOS simulator: the second is queued, then granted when the first is done](docs/demo.gif)
+![A waiting session shows in one row what it waits for, its rank and who holds the place; the footer says what it holds; /locks lists every resource, who uses it and who waits](docs/demo.png)
 
 ```sh
 claude plugin install machine-locks --marketplace ablause/machine-locks
@@ -19,7 +19,7 @@ claude plugin install machine-locks --marketplace ablause/machine-locks
 
 1. Install with the line above, then open two new Claude Code sessions, in two worktrees or two terminals.
 2. Ask each one for work on the iOS simulator, for example "run the app on the simulator and check the login screen".
-3. The first gets the simulator. The second shows that it is queued above its prompt, ends its turn, and goes on by itself when the first one releases it.
+3. The first gets the simulator. The second shows its place in line above its prompt, ends its turn, and goes on by itself when the first one releases it.
 
 Nothing to write in `CLAUDE.md` and nothing to configure: the iOS simulator, the Android emulator and any fixed
 port (`port:8081`) work out of the box.
@@ -49,8 +49,7 @@ waits in line instead of colliding with the other. Every session that loads the 
   `adb kill-server`) is refused while another session uses that device;
 - heavy commands that wait for room: a test suite, a typecheck, a build or a `git push` that runs them starts
   only when the machine can take it, with nothing to acquire ([Heavy commands](#heavy-commands));
-- a band above the prompt with what this session holds or waits on, and buttons to release a slot or leave
-  the line;
+- a [band](#the-band) of one row above the prompt with this session's place in line, and `/locks` for the whole table;
 - slots sized by the machine: a resource can say what one slot uses in memory and cores, and slots are then
   granted from what the machine has free, shared across every resource defined that way;
 - cleanup: a session that exits frees its slots, a background session that failed loses its slots within
@@ -93,11 +92,13 @@ The actions:
   count per kind. A fifth of the memory always stays free, and a slot granted less than three minutes ago
   counts as used until its device has booted. Add `guard` to list the commands that need a slot (`needs`) or
   must never run (`forbid`), as regular expressions.
-- `acquire` answers granted, or queued with how many sessions are ahead. Budgeted resources share one line,
+- `acquire` answers granted, or queued with how many sessions are ahead and who has held the slot longest, since
+  when, or that the machine is short of memory or cores. Budgeted resources share one line,
   served in the order sessions asked, so an emulator is never passed forever by cheaper simulators. The line
   is checked again every thirty seconds while someone waits, since memory frees as a device shuts down
   rather than at its release.
-- `release` frees the slot and tells the next session in line. `list` and `remove` do what they say.
+- `release` frees the slot and tells the next session in line. `list` and `remove` do what they say. When you
+  release a slot or leave a line yourself, from `/locks`, Claude is told, so it stops using it or waiting for it.
 - `history` gives, per resource, how many holds, how many queued first, and the median and 90th percentile
   wait and hold in minutes over the last 500 released slots: what to size a capacity or `memoryGb` on.
 
@@ -124,11 +125,27 @@ The guard reads the command text, leaving out quoted strings and heredoc bodies,
 message that names a boot command runs. It stops a slip, not a script that boots a device on its own, and a
 guard that fails lets the command run.
 
+## The band
+
+Each session shows only what concerns it, in one row above the prompt and one word in the footer:
+
+- **Waiting**: `Waiting for ios-simulator · 2nd in line`, then who has held the slot longest or what the machine
+  lacks, as far as the row has room. The rank counts one line for every budgeted resource.
+- **Holding**: `holding ios-simulator, 2 ports` in the terminal's footer. A narrow one may cut it: `/locks` has it whole.
+- **Somebody waits for what this session holds**: the row says so, even on a narrow terminal.
+- **Neither**: nothing.
+
+`/locks`, typed in any session or clicked in the row, opens a table of the resources in use: who uses them, since
+when, who waits, the free memory, and how long a slot this session waits for is usually held (the median, once
+five holds were recorded). The ports nobody waits for are one count there. `release` and `leave` sit beside this
+session's own slots and ask before they act; `hide` closes the table. On a small terminal it says how many rows it
+left out. Without a mouse, `ctrl+x tab` moves to the band, then `tab` and `enter` press its buttons.
+
 ## Heavy commands
 
 Across every session of the machine, whatever the project, Bash holds a heavy command back until the machine has
 room, then runs it. Claude sees a command that takes longer to answer, with a line saying how long it waited when
-that was 15 seconds or more; the status line says what it waits for.
+that was 15 seconds or more; the status line says what runs and since when, or that memory or cores are short.
 
 | Counts as   | Commands                                                                                          |
 | ----------- | ------------------------------------------------------------------------------------------------- |
@@ -193,6 +210,7 @@ Codex cannot be woken by a message, so it works differently from the mod in four
 
 - `acquire` holds the call until the slot is granted, sending progress notifications meanwhile. Past
   `MACHINE_LOCKS_WAIT_SEC` it answers still queued, the place in line kept, and the same call goes on waiting.
+  It answers sooner when another slot the session had queued for is granted, and says which.
 - Codex hands its MCP servers no session id, so a Codex session is known by its `codex` process, which the
   server and the hook both find among their parents. A holder is alive while that process runs. One Codex
   process that hosts several conversations at once (the desktop app) counts as one session.

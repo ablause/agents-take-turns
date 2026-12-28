@@ -1,6 +1,6 @@
 import { workOf } from './commands'
 import type { Heavy } from './commands'
-import { capacityOf, fingerprintOf, HEAVY_KEY, heavyStateOf, isFirst, isUsageDue, lineOf, movedTo, processesOf, SEEN_EVERY_MS, steppedOut, tryStart, withUsage, without } from './heavy'
+import { capacityOf, fingerprintOf, HEAVY_KEY, heavyReasonOf, heavyStateOf, isFirst, isUsageDue, lineOf, movedTo, processesOf, SEEN_EVERY_MS, steppedOut, tryStart, withUsage, without } from './heavy'
 import type { Gate, HeavyState, Waiting } from './heavy'
 import type { Budget } from './table'
 
@@ -138,7 +138,7 @@ export type Ask = {
   gate?: Gate
 }
 
-const textOf = (heavy: Heavy, ahead: number) => `${heavy.name} waits for room on this machine${ahead > 0 ? `, ${ahead} ahead` : ''}`
+const textOf = (heavy: Heavy, ahead: number, reason: string) => `${heavy.name} waits for room on this machine${ahead > 0 ? `, ${ahead} ahead` : ''}${reason && `, ${reason}`}`
 
 let asked = 0
 
@@ -178,6 +178,7 @@ async function waitInLine(o: TurnOps, me: Waiting, isAborted: () => boolean, isB
   const { pid, gate } = me
   let workedAt = start
   let writtenAt = 0
+  let reason = ''
   try {
     for (;;) {
       const isStopped = gate?.shell !== undefined && !(await aliveOf(o, [gate.shell])).has(gate.shell)
@@ -187,7 +188,7 @@ async function waitInLine(o: TurnOps, me: Waiting, isAborted: () => boolean, isB
       }
       const now = await o.now()
       try {
-        const state = heavyStateOf(await o.get(HEAVY_KEY))
+        let state = heavyStateOf(await o.get(HEAVY_KEY))
         if (capacityOf(state) === 0) {
           await leave(o, me.id)
           return { kind: 'run', waitedMs: now - start }
@@ -204,22 +205,24 @@ async function waitInLine(o: TurnOps, me: Waiting, isAborted: () => boolean, isB
           if (tried) {
             writtenAt = now
             ahead = tried.ahead
+            state = tried.next
             me.since = tried.next.waiting.find(w => w.id === me.id)?.since ?? me.since
           }
         }
         workedAt = now
+        reason = heavyReasonOf(state, now)
         if (isBackground) {
           await stepOut(o, me.id, now)
-          return { kind: 'handback', text: `machine-locks: not started, there is no room on this machine for "${heavy.name}" yet. To go on working while it waits its turn, ${gatedCallOf(me.id)}` }
+          return { kind: 'handback', text: `machine-locks: not started, there is no room on this machine for "${heavy.name}" yet${reason && `, ${reason}`}. To go on working while it waits its turn, ${gatedCallOf(me.id)}` }
         }
-        show(o, me.id, textOf(heavy, Math.max(0, ahead)))
+        show(o, me.id, textOf(heavy, Math.max(0, ahead), reason))
       } catch (error) {
         o.log(`machine-locks heavy: ${String(error)}`)
         if (now - workedAt > BROKEN_MS) return { kind: 'run', waitedMs: now - start }
       }
       if (now - start > HANDBACK_MS && !gate) {
         await stepOut(o, me.id, now)
-        return { kind: 'handback', text: `machine-locks: this command has not run yet. The machine has been too busy for "${heavy.name}" for ${Math.round((now - start) / 60_000)} minutes. Run the same command again to go on waiting: it keeps its place in line. Do not split it or run it another way.` }
+        return { kind: 'handback', text: `machine-locks: this command has not run yet. The machine has been too busy for "${heavy.name}" for ${Math.round((now - start) / 60_000)} minutes${reason && `, ${reason}`}. Run the same command again to go on waiting: it keeps its place in line. Do not split it or run it another way.` }
       }
       // An interruption rejects the wait under way. Any other failure leaves no way to wait, so the command runs.
       const isPaused = await pause(o, POLL_SECONDS).then(() => true, () => false)
