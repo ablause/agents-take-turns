@@ -35,6 +35,15 @@ export function nodeFiles(dir = sharedDirOf(process.env)): Pick<Ops, 'readShared
   }
 }
 
+/** Signal 0 reaches nobody: it only fails, with ESRCH when the process is gone, with EPERM when it is another user's. */
+export function isAlive(pid: number): boolean {
+  try {
+    return process.kill(pid, 0)
+  } catch (error) {
+    return (error as { code?: string }).code !== 'ESRCH'
+  }
+}
+
 const PS_TRIES = 3
 
 /** The parent and the name of a running process: a `ps` that does not say is tried again, then throws. */

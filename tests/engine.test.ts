@@ -181,6 +181,18 @@ test('a ps that lists the live processes frees the gone holder, whatever else it
   expect(await respond(a, { action: 'release', resource: 'port:8081', holder: 'codex:41' })).toBe('port:8081 released')
 })
 
+test('a host that asks the system itself frees a gone Codex holder without ps, and keeps a live one', async () => {
+  const m = machine()
+  const x = { ...m.codex(41), isAlive: (pid: number) => m.running.has(pid) }
+  await respond(m.codex(42), { action: 'acquire', resource: 'port:8081' })
+  await respond(m.codex(43), { action: 'acquire', resource: 'port:8082' })
+  await respond(x, { action: 'define', resource: 'db', capacity: 1 })
+  m.probe.failure = { error: { code: 'ENOENT' }, stdout: '' }
+  m.running.delete(42)
+  expect(await respond(x, { action: 'release', resource: 'port:8081', holder: 'codex:42' })).toBe('port:8081 released')
+  expect(await respond(x, { action: 'release', resource: 'port:8082', holder: 'codex:43' })).toContain('still running')
+})
+
 test('a mkdir that could not run is tried again, and the table changes under the mutex', async () => {
   const m = machine()
   const x = m.codex(41)

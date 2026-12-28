@@ -2,7 +2,7 @@ import { basename } from 'node:path'
 import { createInterface } from 'node:readline'
 import { claudeAgentsVia, INPUT_SCHEMA, releaseSession, respond } from '../hooks/engine'
 import type { Input, Ops } from '../hooks/engine'
-import { CODEX_TOOL, codexPidOf, nodeFiles, run, sessionOf } from './node'
+import { CODEX_TOOL, codexPidOf, isAlive, nodeFiles, run, sessionOf } from './node'
 
 /** How long one acquire call waits before answering still queued: under the server's tool_timeout_sec in config.toml. */
 const WAIT_MS = Number(process.env.MACHINE_LOCKS_WAIT_SEC ?? 1500) * 1000
@@ -24,6 +24,7 @@ const host: Omit<Ops, 'id' | 'pid'> = {
   sleep: ms => new Promise(resolve => setTimeout(resolve, ms)),
   name: async () => `codex ${basename(process.cwd())}`,
   run,
+  isAlive,
   log: text => void process.stderr.write(`${text}\n`),
   tool: CODEX_TOOL,
   waitMs: WAIT_MS,

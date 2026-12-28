@@ -46,6 +46,8 @@ export type Ops = {
   /** What another session's list shows for this one's slots. */
   name: () => Promise<string>
   run: (argv: string[], timeoutMs: number) => Promise<Run>
+  /** Whether a process runs, for a host that can ask the system itself: the others run `ps`. */
+  isAlive?: (pid: number) => boolean
   log: (text: string) => void
   /** How the answers name the lock tool. */
   tool: string
@@ -172,6 +174,8 @@ export async function claudeAgentsVia(run: Ops['run']): Promise<AgentRow[] | nul
 
 async function alivePids(o: Ops, pids: readonly number[]): Promise<Set<number>> {
   if (pids.length === 0) return new Set()
+  const { isAlive } = o
+  if (isAlive) return new Set(pids.filter(pid => isAlive(pid)))
   const ps = await runOrNull(o, ['ps', '-o', 'pid=', '-p', pids.join(',')])
   // ps exits 1 when none of them runs, and prints nothing. Any other failure says nothing of them: they count as alive.
   const isAnswer = ps && (ps.exitCode === 0 || (ps.exitCode === 1 && !ps.stdout.trim() && !ps.stderr?.trim()))

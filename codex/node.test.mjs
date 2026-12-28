@@ -1,13 +1,14 @@
 import './resolve-ts.mjs'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
+import { once } from 'node:events'
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
-const { codexPidOf, run } = await import('./node.ts')
+const { codexPidOf, isAlive, run } = await import('./node.ts')
 
 test('run answers with the exit code and both streams of a command that ended', async () => {
   assert.deepEqual(await run(['sh', '-c', 'echo out; echo err >&2'], 5000), { exitCode: 0, stdout: 'out\n', stderr: 'err\n' })
@@ -24,6 +25,15 @@ test('run rejects a command killed at its time limit', async () => {
 
 test('run rejects a command that traps the signal of its time limit and exits 0', async () => {
   await assert.rejects(run(['sh', '-c', 'trap "exit 0" TERM; echo partial; while :; do sleep 0.05; done'], 1000), /timed out/)
+})
+
+test('isAlive tells a running process, another user\'s included, from one that ended', async () => {
+  const child = spawn('sleep', ['30'], { stdio: 'ignore' })
+  assert.equal(isAlive(child.pid), true)
+  child.kill()
+  await once(child, 'exit')
+  assert.equal(isAlive(child.pid), false)
+  assert.equal(isAlive(1), true)
 })
 
 /** A throwaway folder, alone on the PATH, whose `ps` is `script`: none at all without one. */
