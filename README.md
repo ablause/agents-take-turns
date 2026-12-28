@@ -238,7 +238,8 @@ Codex cannot be woken by a message, so it works differently from the mod in four
   It answers sooner when another slot the session had queued for is granted, and says which.
 - Codex hands its MCP servers no session id, so a Codex session is known by its `codex` process, which the
   server and the hook both find among their parents. A holder is alive while that process runs. One Codex
-  process that hosts several conversations at once (the desktop app) counts as one session.
+  process that hosts several conversations at once (the desktop app) counts as one session. It is found with
+  `ps`: while that fails, the tool answers why and takes no slot, and the hook refuses the commands that need one.
 - There is no band, and no reminder after a long hold.
 - Its [heavy commands](#heavy-commands) start at once; their load still counts for the Claude Code sessions that wait.
 
@@ -268,10 +269,11 @@ is missing does not load at all, so it would disappear from sessions started wit
 
 ```sh
 claude plugin test .
+node --test codex/*.test.mjs
 ```
 
-The tests import `claude-code/testing`, which only exists under that runner: `bun test` alone cannot
-resolve it.
+The first runs `tests/`, which imports `claude-code/testing`: it only exists under that runner, so `bun test` alone
+cannot resolve it. That runner refuses Node's own modules, so what `codex/` asks of the system is tested by the second.
 
 ## License
 

@@ -28,7 +28,7 @@ import {
 import { HEAVY_RESOURCE } from './heavy'
 import type { AgentRow, Budget, Shortage } from './table'
 
-export type Run = { exitCode: number; stdout: string }
+export type Run = { exitCode: number; stdout: string; stderr?: string }
 
 /**
  * What the lock engine needs of its host: Claude Code's `$` in the mod, or a Node process in the Codex MCP server.
@@ -46,6 +46,8 @@ export type Ops = {
   /** What another session's list shows for this one's slots. */
   name: () => Promise<string>
   run: (argv: string[], timeoutMs: number) => Promise<Run>
+  /** Whether a process runs, for a host that can ask the system itself: the others run `ps`. */
+  isAlive?: (pid: number) => boolean
   log: (text: string) => void
   /** How the answers name the lock tool. */
   tool: string
@@ -95,6 +97,8 @@ export const MUTEX_DIR = '/tmp/claude-machine-locks.mutex'
 /** A change holds the mutex for milliseconds: one older than this was left by a session killed mid-change. */
 const MUTEX_STALE_MS = 10_000
 const MUTEX_WAIT_MS = 5_000
+/** How both hosts name a command that is not there to start: tried again, it fails the same way. One that timed out, or that a machine short of processes refused, may pass. */
+const NEVER_STARTS = /ENOENT|EACCES|not found/i
 
 const HISTORY_KEY = 'history'
 const SWEEP_KEY = 'sweepAt'
@@ -121,12 +125,16 @@ async function withMutex<T>(o: Ops, body: () => Promise<T>): Promise<T> {
   const start = await o.now()
   let isHeld = false
   for (;;) {
-    const made = await runOrNull(o, ['mkdir', MUTEX_DIR])
+    let canStart = true
+    const made = await o.run(['mkdir', MUTEX_DIR], 2000).catch(error => {
+      canStart = !NEVER_STARTS.test(`${(error as { code?: unknown } | null)?.code} ${String(error)}`)
+      return null
+    })
     if (made?.exitCode === 0) {
       isHeld = true
       break
     }
-    if ((await o.now()) - start > MUTEX_WAIT_MS) break
+    if (!canStart || (await o.now()) - start > MUTEX_WAIT_MS) break
     if (await isMutexStale(o)) await runOrNull(o, ['rmdir', MUTEX_DIR])
     else await o.sleep(20)
   }
@@ -166,9 +174,12 @@ export async function claudeAgentsVia(run: Ops['run']): Promise<AgentRow[] | nul
 
 async function alivePids(o: Ops, pids: readonly number[]): Promise<Set<number>> {
   if (pids.length === 0) return new Set()
+  const { isAlive } = o
+  if (isAlive) return new Set(pids.filter(pid => isAlive(pid)))
   const ps = await runOrNull(o, ['ps', '-o', 'pid=', '-p', pids.join(',')])
-  // ps exits 1 when none of them runs, and prints nothing.
-  return ps ? alivePidsOf(ps.stdout) : new Set(pids)
+  // ps exits 1 when none of them runs, and prints nothing. Any other failure says nothing of them: they count as alive.
+  const isAnswer = ps && (ps.exitCode === 0 || (ps.exitCode === 1 && !ps.stdout.trim() && !ps.stderr?.trim()))
+  return isAnswer ? alivePidsOf(ps.stdout) : new Set(pids)
 }
 
 const grantText = (o: Ops, resource: string, h: Holder) =>
