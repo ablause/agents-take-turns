@@ -117,8 +117,7 @@ async function withMutex<T>(o: Ops, body: () => Promise<T>): Promise<T> {
   let isHeld = false
   for (;;) {
     const made = await runOrNull(o, ['mkdir', MUTEX_DIR])
-    if (!made) break
-    if (made.exitCode === 0) {
+    if (made?.exitCode === 0) {
       isHeld = true
       break
     }

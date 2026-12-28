@@ -171,6 +171,19 @@ test('a ps that ran and found no process exits with a code, and frees the gone h
   expect(table['port:8081']?.holders.map(h => h.session)).toEqual(['claude-a'])
 })
 
+test('a mkdir that could not run is tried again, and the table changes under the mutex', async () => {
+  const m = machine()
+  const x = m.codex(41)
+  const logs: string[] = []
+  let tries = 0
+  const run: Ops['run'] = async (argv, timeoutMs) => {
+    if (argv[0] === 'mkdir' && ++tries === 1) return resultOf({ killed: true, code: null, signal: 'SIGTERM' }, '')
+    return x.run(argv, timeoutMs)
+  }
+  await respond({ ...x, run, log: text => void logs.push(text) }, { action: 'acquire', resource: 'port:8081' })
+  expect(logs.filter(text => text.includes('not taken'))).toEqual([])
+})
+
 test('a Codex session shares the built-in devices and ports, and the heavy commands are not its line', async () => {
   const m = machine()
   const x = m.codex(41)
