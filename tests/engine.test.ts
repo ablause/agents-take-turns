@@ -194,6 +194,45 @@ test('a mkdir that could not run is tried again, and the table changes under the
   expect(logs.filter(text => text.includes('not taken'))).toEqual([])
 })
 
+/** A session whose `mkdir` fails as `fail` says, and what it logs of the mutex. */
+function withoutMkdir(m: ReturnType<typeof machine>, fail: (tries: number) => Run | undefined) {
+  const x = m.codex(41)
+  const logs: string[] = []
+  let tries = 0
+  const run: Ops['run'] = async (argv, timeoutMs) => (argv[0] === 'mkdir' ? fail(++tries) : undefined) ?? x.run(argv, timeoutMs)
+  return { o: { ...x, run, log: (text: string) => void logs.push(text) }, untaken: () => logs.filter(text => text.includes('not taken')) }
+}
+
+for (const [host, error] of [['Node', { code: 'ENOENT' }], ['Claude Code', new Error('Executable not found in $PATH: "mkdir"')]] as const) {
+  test(`a mkdir that can never start, as ${host} says it, holds a table change for less than a second`, async () => {
+    const m = machine()
+    const { o, untaken } = withoutMkdir(m, () => resultOf(error, ''))
+    const start = m.clock.now
+    await respond(o, { action: 'define', resource: 'db', capacity: 1 })
+    expect(m.clock.now - start).toBeLessThan(1000)
+    expect(untaken()).toHaveLength(1)
+  })
+}
+
+test('a mkdir the machine has no process left for is tried until it starts, and the table changes under the mutex', async () => {
+  const m = machine()
+  const start = m.clock.now
+  const { o, untaken } = withoutMkdir(m, () => (m.clock.now - start < 2000 ? resultOf({ code: 'EAGAIN' }, '') : undefined))
+  await respond(o, { action: 'define', resource: 'db', capacity: 1 })
+  expect(untaken()).toEqual([])
+})
+
+test('a mkdir that times out twice is tried a third time, and the table changes under the mutex', async () => {
+  const m = machine()
+  const { o, untaken } = withoutMkdir(m, tries => {
+    if (tries > 2) return undefined
+    m.clock.now += 2000
+    return resultOf({ killed: true, code: null, signal: 'SIGTERM' }, '')
+  })
+  await respond(o, { action: 'define', resource: 'db', capacity: 1 })
+  expect(untaken()).toEqual([])
+})
+
 test('a Codex session shares the built-in devices and ports, and the heavy commands are not its line', async () => {
   const m = machine()
   const x = m.codex(41)
