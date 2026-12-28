@@ -170,10 +170,10 @@ export function longestText<T extends { since?: number }>(entries: readonly T[],
 }
 
 /** What a session queued on `lock` waits for: its holders, or what the machine lacks when a budgeted lock has slots left. */
-export function waitReasonOf(lock: Lock | undefined, now: number, shortage?: Shortage): string {
+export function waitReasonOf(lock: Lock | undefined, now: number, session: string, shortage?: Shortage): string {
   if (!lock) return ''
   if (lock.scale && lock.holders.length < lock.scale.max) return shortage ? SHORTAGE_TEXT[shortage] : ''
-  return longestText(lock.holders, now, h => `held by ${shortNameOf(h.name) || 'an unnamed session'}`)
+  return longestText(lock.holders, now, h => `held by ${h.session === session ? 'this session' : shortNameOf(h.name) || 'an unnamed session'}`)
 }
 
 export type Budget = { totalMb: number; freeMb: number; load: number; cores: number }

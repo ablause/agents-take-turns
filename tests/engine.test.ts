@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { release, respond, sharedDirOf, sweep } from '../hooks/engine'
+import { release, releaseByPerson, respond, sharedDirOf, sweep } from '../hooks/engine'
 import type { Ops, Run } from '../hooks/engine'
 
 /** One machine: the table's files, the mutex, the clock and the running processes every host shares. */
@@ -45,7 +45,7 @@ function machine() {
     submit: async text => void submitted.push(text),
     agents: async () => [{ sessionId: 'claude-a', state: 'working' }, { sessionId: 'claude-b', state: 'working' }],
   })
-  const codex = (pid: number, waitMs = 60_000): Ops => (running.add(pid), { ...base(`codex:${pid}`), pid, waitMs })
+  const codex = (pid: number, waitMs = 60_000): Ops => (running.add(pid), { ...base(`codex:${pid}`), pid, waitMs, queued: new Map() })
   return { files, clock, running, sent, submitted, claude, codex }
 }
 
@@ -185,4 +185,264 @@ test('a session that waits for two budgeted resources is told its rank for the o
   expect(await respond(b, { action: 'acquire', resource: 'sim' })).toStartWith('sim queued, 1 ahead')
   m.clock.now += 1000
   expect(await respond(a, { action: 'acquire', resource: 'emulator' })).toStartWith('emulator queued, 2 ahead')
+})
+
+/** What the machine measures: `freePercent` of 32 GB, on idle cores. A slot of 4 GB needs a third free, the fifth always kept included. */
+const withRoom = (o: Ops, room: { freePercent: number }): Ops => ({
+  ...o,
+  run: async (argv, timeoutMs) => {
+    if (argv[0] === 'sysctl') return { exitCode: 0, stdout: '{ 1.00 1.00 1.00 }\n16\n34359738368' }
+    if (argv[0] === 'memory_pressure') return { exitCode: 0, stdout: `free percentage: ${room.freePercent}%` }
+    return o.run(argv, timeoutMs)
+  },
+})
+
+for (const label of ['', 'T1']) {
+  const slot = label ? { label } : {}
+  const named = label ? ` ${label}` : ''
+
+  test(`a session that asks for a second budgeted resource is told when that grants it the first${named && ', both labelled'}`, async () => {
+    const m = machine()
+    const room = { freePercent: 21 }
+    const ownGrants: string[] = []
+    const a: Ops = { ...withRoom(m.claude('claude-a'), room), ownGrants }
+    for (const resource of ['sim', 'emulator']) await respond(a, { action: 'define', resource, capacity: 1, memoryGb: 4 })
+    expect(await respond(a, { action: 'acquire', resource: 'sim', ...slot })).toStartWith('sim queued')
+    m.clock.now += 1000
+    room.freePercent = 40
+    expect(await respond(a, { action: 'acquire', resource: 'emulator', ...slot })).toStartWith('emulator queued')
+    expect(ownGrants).toEqual([expect.stringContaining(`GRANTED sim${named}: the slot you queued for is yours now`)])
+  })
+
+  test(`a Codex session is told of the first in the answer of its second acquire${named && ', both labelled'}`, async () => {
+    const m = machine()
+    const room = { freePercent: 21 }
+    const ownGrants: string[] = []
+    const x: Ops = { ...withRoom(m.codex(41, 4_000), room), ownGrants }
+    for (const resource of ['sim', 'emulator']) await respond(x, { action: 'define', resource, capacity: 1, memoryGb: 4 })
+    expect(await respond(x, { action: 'acquire', resource: 'sim', ...slot })).toStartWith('sim still queued')
+    m.clock.now += 1000
+    room.freePercent = 40
+    expect(await respond(x, { action: 'acquire', resource: 'emulator', ...slot })).toStartWith('emulator still queued')
+    await respond(x, { action: 'list' })
+    expect(ownGrants).toEqual([expect.stringContaining(`GRANTED sim${named}: the slot you queued for is yours now`)])
+  })
+}
+
+test('a Codex session waiting for one slot is told at once that another session freed the one it had queued for', async () => {
+  const m = machine()
+  const a = m.claude('claude-a')
+  for (const resource of ['db', 'disk']) {
+    await respond(a, { action: 'define', resource, capacity: 1 })
+    await respond(a, { action: 'acquire', resource })
+  }
+  const ownGrants: string[] = []
+  const x: Ops = { ...m.codex(41, 60_000), ownGrants }
+  expect(await respond({ ...x, waitMs: 0 }, { action: 'acquire', resource: 'db' })).toStartWith('db still queued')
+  let polls = 0
+  m.clock.onSleep = async () => {
+    if (++polls === 2) await release(a, 'db', { session: 'claude-a' })
+  }
+  const answer = await respond(x, { action: 'acquire', resource: 'disk' })
+  expect(polls).toBe(2)
+  expect(answer).toStartWith('disk still queued, 0 ahead')
+  expect(ownGrants).toEqual([expect.stringContaining('GRANTED db: the slot you queued for is yours now')])
+  await release(a, 'disk', { session: 'claude-a' })
+  expect(await respond(x, { action: 'acquire', resource: 'disk' })).toBe('disk granted: it is yours until you release it')
+  expect(await respond(x, { action: 'release', resource: 'disk' })).toBe('disk released')
+  expect(ownGrants).toHaveLength(1)
+})
+
+/** `db` and `disk`, both held by the Claude session `a`. */
+async function twoTaken(m: ReturnType<typeof machine>): Promise<Ops> {
+  const a = m.claude('claude-a')
+  for (const resource of ['db', 'disk']) {
+    await respond(a, { action: 'define', resource, capacity: 1 })
+    await respond(a, { action: 'acquire', resource })
+  }
+  return a
+}
+
+test('two conversations of one Codex process that wait each hear only of their own slot', async () => {
+  const m = machine()
+  const a = await twoTaken(m)
+  const x = m.codex(41)
+  const calls = (['db', 'disk'] as const).map(resource => ({ resource, ownGrants: [] as string[] }))
+  let polls = 0
+  m.clock.onSleep = async () => {
+    if (++polls === 4) await release(a, 'db', { session: 'claude-a' })
+    if (polls === 12) await release(a, 'disk', { session: 'claude-a' })
+  }
+  const answers = await Promise.all(calls.map(({ resource, ownGrants }) => respond({ ...x, ownGrants }, { action: 'acquire', resource })))
+  expect(answers).toEqual(['db granted: it is yours until you release it', 'disk granted: it is yours until you release it'])
+  expect(calls.flatMap(c => c.ownGrants)).toEqual([])
+})
+
+test('a Codex call given up on stops waiting, keeps its place, and leaves its grant for the next answer', async () => {
+  const m = machine()
+  const a = await twoTaken(m)
+  const ownGrants: string[] = []
+  const x: Ops = { ...m.codex(41), ownGrants }
+  let isCancelled = false
+  let polls = 0
+  m.clock.onSleep = async () => {
+    polls += 1
+    isCancelled = true
+    await release(a, 'db', { session: 'claude-a' })
+  }
+  await respond({ ...x, isCancelled: () => isCancelled }, { action: 'acquire', resource: 'db' })
+  expect([polls, ownGrants]).toEqual([1, []])
+  await respond(x, { action: 'list' })
+  expect(ownGrants).toEqual([expect.stringContaining('GRANTED db:')])
+})
+
+test('a cancelled Codex call asked again is answered once, and tells no other conversation', async () => {
+  const m = machine()
+  const a = await twoTaken(m)
+  const x = m.codex(41)
+  let polls = 0
+  m.clock.onSleep = async () => {
+    if (++polls === 9) await release(a, 'db', { session: 'claude-a' })
+    if (polls === 18) await release(a, 'disk', { session: 'claude-a' })
+  }
+  const others: string[] = []
+  const [, again, other] = await Promise.all([
+    respond({ ...x, isCancelled: () => polls > 2 }, { action: 'acquire', resource: 'db' }),
+    respond(x, { action: 'acquire', resource: 'db' }),
+    respond({ ...x, ownGrants: others }, { action: 'acquire', resource: 'disk' }),
+  ])
+  expect([again, other]).toEqual(['db granted: it is yours until you release it', 'disk granted: it is yours until you release it'])
+  expect(others).toEqual([])
+})
+
+test('a slot another server of the same Codex process took is nobody else\'s news', async () => {
+  const m = machine()
+  await respond(m.codex(41), { action: 'acquire', resource: 'port:8081' })
+  const ownGrants: string[] = []
+  await respond({ ...m.codex(41), ownGrants }, { action: 'list' })
+  expect(ownGrants).toEqual([])
+})
+
+test('a GRANTED the host refused is sent again by the next sweep', async () => {
+  const m = machine()
+  const prompts: string[] = []
+  const answers = [{ drop: 'a Stop stands' }, { text: '' }]
+  const a: Ops = { ...m.claude('claude-a'), submitNow: async text => (prompts.push(text), answers.shift()) }
+  await respond(a, { action: 'define', resource: 'db', capacity: 1 })
+  for (const label of ['T1', 'T2']) await respond(a, { action: 'acquire', resource: 'db', label })
+  await release(a, 'db', { session: 'claude-a', label: 'T1' })
+  for (let i = 0; i < 3; i++) await sweep(a)
+  expect(prompts).toEqual([expect.stringContaining('GRANTED db T2'), expect.stringContaining('GRANTED db T2')])
+})
+
+test('a cancelled Codex call that wakes after its slot was asked again and granted says nothing more', async () => {
+  const m = machine()
+  const a = await twoTaken(m)
+  const ownGrants: string[] = []
+  const x: Ops = { ...m.codex(41), ownGrants }
+  let again = ''
+  let isCancelled = false
+  m.clock.onSleep = async () => {
+    if (isCancelled) return
+    isCancelled = true
+    await release(a, 'db', { session: 'claude-a' })
+    again = await respond(x, { action: 'acquire', resource: 'db' })
+  }
+  await respond({ ...x, isCancelled: () => isCancelled }, { action: 'acquire', resource: 'db' })
+  await respond(x, { action: 'list' })
+  expect(again).toContain('db granted')
+  expect(ownGrants).toEqual([])
+})
+
+test('a slot the person took back is told again until the host lets the message in, unless it was asked for since', async () => {
+  const m = machine()
+  const prompts: string[] = []
+  const host = { isStopped: true }
+  const a: Ops = { ...m.claude('claude-a'), unsent: [], submitNow: async text => (prompts.push(text), host.isStopped ? { drop: 'a Stop stands' } : { text }) }
+  for (const resource of ['db', 'disk']) {
+    await respond(a, { action: 'define', resource, capacity: 1 })
+    await respond(a, { action: 'acquire', resource })
+    await releaseByPerson(a, { resource, label: '' })
+  }
+  await sweep(a)
+  await respond(a, { action: 'acquire', resource: 'disk' })
+  host.isStopped = false
+  prompts.length = 0
+  await sweep(a)
+  await sweep(a)
+  expect(prompts).toEqual([expect.stringContaining('The person released db,')])
+})
+
+test('a session that waits for a slot it holds itself is not named as another', async () => {
+  const m = machine()
+  const a = m.claude('claude-a')
+  await respond(a, { action: 'define', resource: 'db', capacity: 1 })
+  await respond(a, { action: 'acquire', resource: 'db', label: 'T1' })
+  expect(await respond(a, { action: 'acquire', resource: 'db', label: 'T2' })).toContain('held by this session for less than 1 min')
+})
+
+test('a Claude session granted from Codex that asks again before its sweep is told once', async () => {
+  const m = machine()
+  const x = m.codex(41)
+  const a = m.claude('claude-a')
+  await respond(x, { action: 'define', resource: 'db', capacity: 1 })
+  await respond(x, { action: 'acquire', resource: 'db' })
+  await respond(a, { action: 'acquire', resource: 'db' })
+  await respond(x, { action: 'release', resource: 'db' })
+  expect(await respond(a, { action: 'acquire', resource: 'db' })).toContain('granted')
+  await sweep(a)
+  expect(m.submitted).toEqual([])
+})
+
+/** A prompt that waits for a turn this very call holds up. */
+const never = () => new Promise<never>(() => {})
+
+test('a subagent whose acquire grants the main loop its slot is answered, whatever the running turn', async () => {
+  const m = machine()
+  const room = { freePercent: 21 }
+  const prompts: string[] = []
+  const a: Ops = { ...withRoom(m.claude('claude-a'), room), submit: never, submitNow: text => (prompts.push(text), never()) }
+  for (const resource of ['sim', 'emulator']) await respond(a, { action: 'define', resource, capacity: 1, memoryGb: 4 })
+  await respond({ ...a, ownGrants: [] }, { action: 'acquire', resource: 'sim' })
+  m.clock.now += 1000
+  room.freePercent = 40
+  expect(await respond({ ...a, agent: 'w1', ownGrants: [] }, { action: 'acquire', resource: 'emulator', label: 'w1' })).toStartWith('emulator queued')
+  expect(prompts).toEqual([expect.stringContaining('GRANTED sim')])
+})
+
+test('a slot the person releases is told before the grant it makes for this session, and the press never waits', async () => {
+  const m = machine()
+  const prompts: string[] = []
+  const a: Ops = { ...m.claude('claude-a'), submit: never, submitNow: text => (prompts.push(text), never()) }
+  await respond(a, { action: 'define', resource: 'db', capacity: 1 })
+  for (const label of ['T1', 'T2']) await respond(a, { action: 'acquire', resource: 'db', label })
+  await releaseByPerson(a, { resource: 'db', label: 'T1' })
+  expect(prompts).toEqual([expect.stringContaining('The person released db T1'), expect.stringContaining('GRANTED db T2')])
+})
+
+test('a slot the person releases or leaves is told to the loop that had it, and to nobody when it was gone already', async () => {
+  const m = machine()
+  const now: string[] = []
+  const agents: { to: string; text: string }[] = []
+  const a: Ops = { ...m.claude('claude-a'), submitNow: async text => void now.push(text), sendAgent: async (to, text) => (agents.push({ to, text }), to !== 'gone') }
+  const b = m.claude('claude-b')
+  await respond(b, { action: 'define', resource: 'db', capacity: 1 })
+  await respond(a, { action: 'acquire', resource: 'db', label: 'T1' })
+  await respond(b, { action: 'acquire', resource: 'db' })
+  await releaseByPerson(a, { resource: 'db', label: 'T1' })
+  expect(now).toEqual([expect.stringContaining('[machine-locks] The person released db T1, which this session held. Stop using it now')])
+  expect(m.sent).toEqual([{ to: 'claude-b', text: expect.stringContaining('GRANTED db:') }])
+  await releaseByPerson(a, { resource: 'db', label: 'T1' })
+  expect(now).toHaveLength(1)
+
+  await respond(a, { action: 'acquire', resource: 'db' })
+  await releaseByPerson(a, { resource: 'db', label: '' })
+  expect(now[1]).toContain('[machine-locks] The person left the line for db: no GRANTED will come. Stop waiting for it')
+
+  await respond({ ...a, agent: 'w1' }, { action: 'acquire', resource: 'db', label: 'w1' })
+  await releaseByPerson(a, { resource: 'db', label: 'w1' })
+  expect(agents).toEqual([{ to: 'w1', text: expect.stringContaining('The person left the line for db w1') }])
+  await respond({ ...a, agent: 'gone' }, { action: 'acquire', resource: 'db', label: 'gone' })
+  await releaseByPerson(a, { resource: 'db', label: 'gone' })
+  expect(now).toHaveLength(3)
 })

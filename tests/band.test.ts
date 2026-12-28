@@ -37,6 +37,7 @@ test('the rank counts the whole line a budgeted resource shares, and a plain res
   expect(shared).toBe('Ranks count one line shared by ios-simulator, android-emulator')
   const plain = at200({ db: { capacity: 1, holders: [who('b', 5, 'beta')], queue: [who('c', 4), who('a', 1)] }, 'ios-simulator': sim([who('d', 9)]) })
   expect(bandModelOf(plain)?.wait?.rank).toBe(2)
+  expect(bandModelOf(at200({ db: one([who('a', 5, 'alpha')], [{ ...who('a', 1, 'alpha'), label: 'T2' }]) }))?.wait?.reason).toEqual({ holder: 'you', since: '5 min' })
   expect([1, 2, 3, 4, 11, 12, 13, 21, 111].map(ordinalOf)).toEqual(['1st', '2nd', '3rd', '4th', '11th', '12th', '13th', '21st', '111th'])
 })
 
@@ -148,6 +149,11 @@ async function session($: Tester[0], on: Tester[1], locks: MachineLocksBandView[
     files.set(e.path, e.text)
     return { value: undefined }
   })
+  const prompts: string[] = []
+  on('prompt.submit', (_$, e) => {
+    prompts.push(e.text)
+    return { text: e.text }
+  })
   on('clock.now', () => ({ value: 200 * MIN }))
   on('session.id', () => ({ value: 'a' }))
   on('session.cwd', () => ({ value: '/w/a' }))
@@ -176,6 +182,7 @@ async function session($: Tester[0], on: Tester[1], locks: MachineLocksBandView[
   const footer = await mount('PromptHint', { tail: 'engine' })
   return {
     band,
+    prompts,
     write: (next: MachineLocksBandView['locks']) => void files.set(TABLE, JSON.stringify(next)),
     says: async (text: RegExp, where = band) => (await where.find({ type: 'Text', text })) !== undefined,
     footer,
@@ -250,6 +257,7 @@ test('the table asks before it frees a slot or a place in line, and frees that o
   expect(await s.says(/^Give up 1st place for disk\?$/)).toBe(true)
   await s.band.press({ key: 'confirm' })
   expect(await s.band.find({ type: 'Button', key: 'leave-disk-' })).toBeUndefined()
+  expect(s.prompts).toEqual(['released db', 'released port:8081', 'left the line for disk'].map(what => expect.stringContaining(`The person ${what}`)))
   await s.close()
 })
 

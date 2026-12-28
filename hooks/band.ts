@@ -44,7 +44,7 @@ function rankOf(locks: BandView['locks'], resource: string, holder: Holder): num
   return line.findIndex(w => w.resource === resource && isSame(w.holder, holder)) + 1
 }
 
-/** What concerns this session: what it waits for, else what it holds. Null when it does neither. */
+/** What concerns this session: what it waits for and what it holds. Null when it does neither. */
 export function bandModelOf(view: BandView): BandModel | null {
   const { locks, session, at } = view
   const { shortage } = admitIn(locks, view.room, at)
@@ -57,7 +57,7 @@ export function bandModelOf(view: BandView): BandModel | null {
         const isFull = lock.holders.length >= (lock.scale?.max ?? lock.capacity)
         const reason =
           isFull && oldest
-            ? { holder: shortNameOf(oldest.name, 48) || 'an unnamed session', since: oldest.since === undefined ? '' : timeOf(at - oldest.since) }
+            ? { holder: isMine(oldest) ? 'you' : shortNameOf(oldest.name, 48) || 'an unnamed session', since: oldest.since === undefined ? '' : timeOf(at - oldest.since) }
             : shortage
               ? { shortage: SHORTAGE_TEXT[shortage] }
               : null
@@ -175,7 +175,7 @@ export function tableOf(view: BandView, columns: number, maxRows: number, action
   const ports =
     grouped.length === 0 ? '' : own === grouped.length ? `${own} taken, all yours` : `${grouped.length} taken by ${countOf(sessions, 'session')}${own ? `, ${own} of them yours` : ''}`
   const inLine = [...new Set(budgetQueueOf(locks).map(w => w.resource))]
-  const shared = inLine.length > 1 ? `Ranks count one line shared by ${inLine.join(', ')}` : ''
+  const shared = inLine.length > 1 && maxRows > 5 ? `Ranks count one line shared by ${inLine.join(', ')}` : ''
 
   // The headings and the row of "Hide", then the ports, the note on the shared line and the count of what is left out.
   const room = Math.max(1, maxRows - 2 - (shared ? 1 : 0) - (ports ? 1 : 0))

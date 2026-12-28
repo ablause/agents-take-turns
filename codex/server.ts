@@ -31,6 +31,7 @@ const ops: Ops = {
   tool: CODEX_TOOL,
   pid,
   waitMs: WAIT_MS,
+  queued: new Map(),
   // Where the claude CLI is installed, a Claude holder whose session is gone is freed from here too: otherwise only a waiting Claude session would.
   agents: () => claudeAgentsVia(run),
 }
@@ -38,23 +39,29 @@ const ops: Ops = {
 type Message = { jsonrpc: '2.0'; id?: number | string; method?: string; params?: Record<string, unknown> }
 
 const send = (message: object) => void process.stdout.write(`${JSON.stringify(message)}\n`)
+/** The calls under way, true for one the client gave up on. */
+const calls = new Map<Message['id'], boolean>()
 const reply = (id: Message['id'], result: object) => send({ jsonrpc: '2.0', id, result })
 
 async function callTool(id: Message['id'], params: Record<string, unknown>): Promise<void> {
   if (params.name !== 'locks') return send({ jsonrpc: '2.0', id, error: { code: -32602, message: `unknown tool ${String(params.name)}` } })
   const token = (params._meta as { progressToken?: unknown } | undefined)?.progressToken
   let ticks = 0
+  calls.set(id, false)
   const ownGrants: string[] = []
   const callOps: Ops = {
     ...ops,
     ownGrants,
+    isCancelled: () => calls.get(id) === true,
     ...(token === undefined ? {} : { progress: (message: string) => send({ jsonrpc: '2.0', method: 'notifications/progress', params: { progressToken: token, progress: ++ticks, message } }) }),
   }
   try {
     const text = await respond(callOps, (params.arguments ?? {}) as Input)
-    reply(id, { content: [{ type: 'text', text: [text, ...ownGrants].join('\n') }], isError: false })
+    if (!calls.get(id)) reply(id, { content: [text, ...ownGrants].map(said => ({ type: 'text', text: said })), isError: false })
   } catch (error) {
-    reply(id, { content: [{ type: 'text', text: `machine-locks could not answer (${String(error)}). Call "list" to read the table, then ask again.` }], isError: true })
+    if (!calls.get(id)) reply(id, { content: [{ type: 'text', text: `machine-locks could not answer (${String(error)}). Call "list" to read the table, then ask again.` }], isError: true })
+  } finally {
+    calls.delete(id)
   }
 }
 
@@ -70,6 +77,11 @@ function handle(message: Message): void {
   }
   if (method === 'tools/list') return reply(id, { tools: [{ name: 'locks', description: DESCRIPTION, inputSchema: INPUT_SCHEMA }] })
   if (method === 'tools/call') return void callTool(id, params)
+  if (method === 'notifications/cancelled') {
+    const given = params.requestId as Message['id']
+    if (calls.has(given)) calls.set(given, true)
+    return
+  }
   if (method === 'ping') return reply(id, {})
   if (id !== undefined) send({ jsonrpc: '2.0', id, error: { code: -32601, message: `unsupported: ${method}` } })
 }

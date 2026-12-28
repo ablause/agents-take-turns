@@ -1,6 +1,6 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
-import { ADMIT_MS, apiOf, claudeAgentsVia, INPUT_SCHEMA, loadHistory, loadLocks, machineBudget, release, releaseSession, respond, sharedDirOf, sweep } from './engine'
+import { ADMIT_MS, apiOf, claudeAgentsVia, INPUT_SCHEMA, loadHistory, loadLocks, machineBudget, releaseByPerson, releaseSession, respond, sharedDirOf, sweep } from './engine'
 import type { Input, Ops } from './engine'
 import { guardVerdictOf, roomOf, usualHoldsOf } from './table'
 import { HEAVY_RESOURCE } from './heavy'
@@ -64,6 +64,7 @@ function sharedFilesOf(io: FileIo): Pick<Ops, 'readShared' | 'writeShared'> {
   }
 }
 
+const unsent: NonNullable<Ops['unsent']> = []
 let ownName: { id: string; name: string } | null = null
 
 /** This session's name as `claude agents` lists it, else its folder's: what another session's board shows for its slots. */
@@ -94,6 +95,8 @@ const opsOf = ($: EngineInterface): Ops => {
     send: async (sessionId, text) => (await $.session.send({ to: { sessionId }, text })).isDelivered,
     sendAgent: async (agentId, text) => (await $.session.send({ to: { agentId }, text })).isDelivered,
     submit: text => $.prompt.submit({ text }),
+    submitNow: text => $.prompt.submit({ text, wait: false }),
+    unsent,
     agents: () => claudeAgentsVia(run),
   }
 }
@@ -156,7 +159,7 @@ async function respondHeavy(t: TurnOps, input: Input): Promise<string> {
   return capacity === 0 ? `${HEAVY_RESOURCE} off: heavy commands no longer wait, in every session of this machine` : `${HEAVY_RESOURCE} defined, ${capacity} suites or builds at once`
 }
 
-/** The table shows the machine's room, which the band alone does not measure. */
+/** The table shows the machine's room, which the band measures only for a wait. */
 async function openTable($: EngineInterface, wanted: BandOpen): Promise<void> {
   await update($, bandOpen, () => wanted)
   await refreshBand($, opsOf($))
@@ -164,8 +167,7 @@ async function openTable($: EngineInterface, wanted: BandOpen): Promise<void> {
 
 async function releaseFromBand($: EngineInterface, slot: Slot & { onlyQueued?: true }): Promise<void> {
   const o = opsOf($)
-  await release(o, slot.resource, { ...slot, session: await o.id() })
-  await update($, bandOpen, open => (open === 'ports' ? 'table' : open))
+  await releaseByPerson(o, slot)
   await refreshBand($, o)
 }
 
@@ -237,6 +239,7 @@ export const register: Register = on => {
       send: async (sessionId, text) => (await built.session.send({ to: { sessionId }, text })).isDelivered,
       sendAgent: async (agentId, text) => (await built.session.send({ to: { agentId }, text })).isDelivered,
       submit: text => built.prompt.submit({ text }),
+      submitNow: text => built.prompt.submit({ text, wait: false }),
       agents: () => claudeAgentsVia(run),
     }
     return { ...built, machineLocks: apiOf(ops) }
@@ -255,12 +258,12 @@ export const register: Register = on => {
     resume()
     $.clock.every(ADMIT_MS, () => {
       resume()
-      // A grant to this session itself is a prompt that waits for the running turn to end: the band does not.
-      const submit = (text: string) => {
+      // The sweep may go on for seconds after a grant to this session itself: the band does not wait for its end.
+      const submitNow = (text: string) => {
         refreshSoon($)
-        return $.prompt.submit({ text })
+        return $.prompt.submit({ text, wait: false })
       }
-      void sweep({ ...o, submit }, () => openLostGate(turns))
+      void sweep({ ...o, submitNow }, () => openLostGate(turns))
         .then(() => refreshBand($, o))
         .catch(error => o.log(`machine-locks sweep: ${String(error)}`))
     })
