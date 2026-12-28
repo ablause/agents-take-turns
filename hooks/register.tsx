@@ -186,7 +186,7 @@ function drawBand($: EngineInterface, e: RenderEvent, model: BandModel) {
           ))}
           {model.queued.map(s => (
             <Box key={`queued-${s.resource}-${s.label}`} columnGap={1}>
-              <Text color={WARN}>{`queued #${s.position} ${slotName(s)}`}</Text>
+              <Text color={WARN}>{`queued #${s.position} ${slotName(s)}${s.reason && `, ${s.reason}`}`}</Text>
               <Button key={`leave-${s.resource}-${s.label}`} label="Leave the line" variant="secondary" onPress={() => releaseFromBand($, s)} />
             </Box>
           ))}

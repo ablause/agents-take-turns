@@ -1,6 +1,6 @@
 import type { Weight } from './commands'
-import { MEMORY_FLOOR } from './table'
-import type { Budget } from './table'
+import { longestText, MEMORY_FLOOR, SHORTAGE_TEXT, shortNameOf } from './table'
+import type { Budget, Shortage } from './table'
 
 /** The `$.store` key of the heavy commands running and waiting, apart from the locks so that neither line can block the other. */
 export const HEAVY_KEY = 'heavy'
@@ -12,8 +12,8 @@ export const HEAVY_RESOURCE = 'heavy-commands'
 export type Running = { id: string; pid: number; session: string; name: string; command: string; weight: Weight; since: number; isShell?: true; usage?: Usage }
 /** The CPU seconds each process of a background command had used at `at`, and since when the command has used next to none. */
 export type Usage = { at: number; quietSince: number; seconds: Record<string, number> }
-/** A command in line. Its hook refreshes `seenAt`; `key` is the same for the same command of the same loop. */
-export type Waiting = Running & { key: string; seenAt: number; gate?: Gate }
+/** A command in line. Its hook refreshes `seenAt`; `key` is the same for the same command of the same loop. `shortage` is what the machine lacked when the first in line last tried. */
+export type Waiting = Running & { key: string; seenAt: number; gate?: Gate; shortage?: Shortage }
 /** The file a background task waits on, and the task's shell once known. */
 export type Gate = { file: string; shell?: number }
 export type HeavyState = { capacity?: number; running: Running[]; waiting: Waiting[] }
@@ -68,20 +68,20 @@ function joined(state: HeavyState, me: Waiting, now: number): HeavyState {
 export const isFirst = (state: HeavyState, me: Waiting, alive: ReadonlySet<number>, now: number) =>
   lineOf(joined({ ...state, waiting: state.waiting.filter(w => alive.has(w.pid)) }, me, now), now)[0]?.id === me.id
 
-/** Whether a command of `weight` that has waited `waitedMs` fits beside the ones running. Without a measure, only the shares count. */
-function hasRoom(running: readonly Running[], capacity: number, weight: Weight, budget: Budget | null, waitedMs: number, now: number): boolean {
+/** What keeps a command of `weight` that has waited `waitedMs` from starting beside the ones running, or null. Without a measure, only the shares count. */
+function blockOf(running: readonly Running[], capacity: number, weight: Weight, budget: Budget | null, waitedMs: number, now: number): 'running' | Shortage | null {
   const shareOf = (w: Weight) => (w === 'wide' ? 1 / capacity : Math.min(NARROW_SHARE, 1 / capacity))
   const counted = running.filter(r => now - r.since < COUNTED_MS)
-  if (counted.length === 0 && waitedMs >= ALONE_WAIT_MS) return true
-  if (sum(counted.map(r => shareOf(r.weight))) + shareOf(weight) > 1.001) return false
-  if (!budget) return true
+  if (counted.length === 0 && waitedMs >= ALONE_WAIT_MS) return null
+  if (sum(counted.map(r => shareOf(r.weight))) + shareOf(weight) > 1.001) return 'running'
+  if (!budget) return null
   const warming = counted.filter(r => now - r.since < WARMING_MS)
-  const limit = budget.cores * LOAD_PER_CORE
+  const shortageOf = (memory: number, load: number) => (memory < budget.totalMb * MEMORY_FLOOR ? 'memory' : load > budget.cores * LOAD_PER_CORE ? 'cores' : null)
   // Alone, a command wider than what is left of a busy machine still runs: only an overloaded one makes it wait.
-  if (counted.length === 0) return budget.load <= limit && budget.freeMb >= budget.totalMb * MEMORY_FLOOR
+  if (counted.length === 0) return shortageOf(budget.freeMb, budget.load)
   const load = budget.load + budget.cores * (sum(warming.map(r => shareOf(r.weight))) + shareOf(weight))
   const memory = budget.freeMb - sum(warming.map(r => MEMORY_MB[r.weight])) - MEMORY_MB[weight]
-  return load <= limit && memory >= budget.totalMb * MEMORY_FLOOR
+  return shortageOf(memory, load)
 }
 
 /**
@@ -94,10 +94,24 @@ export function tryStart(state: HeavyState, me: Waiting, alive: ReadonlySet<numb
   const swept = joined({ ...state, running: state.running.filter(r => alive.has(r.pid)), waiting: state.waiting.filter(w => alive.has(w.pid)) }, me, now)
   const line = lineOf(swept, now)
   const ahead = line.findIndex(w => w.id === me.id)
-  const own = line[ahead] as Waiting
-  if (ahead > 0 || !hasRoom(swept.running, capacityOf(state), me.weight, budget, now - own.since, now)) return { next: swept, isStarted: false, ahead }
+  const { shortage: _shortage, ...own } = line[ahead] as Waiting
+  const block = ahead > 0 ? 'running' : blockOf(swept.running, capacityOf(state), me.weight, budget, now - own.since, now)
+  if (block) {
+    const waiter: Waiting = block === 'running' ? own : { ...own, shortage: block }
+    return { next: { ...swept, waiting: swept.waiting.map(w => (w.id === me.id ? waiter : w)) }, isStarted: false, ahead }
+  }
   const { key: _key, seenAt: _seenAt, gate: _gate, ...entry } = own
   return { next: { ...swept, running: [...swept.running, { ...entry, since: now }], waiting: swept.waiting.filter(w => w.id !== me.id) }, isStarted: true, ahead: 0 }
+}
+
+/** What the line waits for: what the machine lacks for its first, else the commands that take the room. */
+export function heavyReasonOf(state: HeavyState, now: number): string {
+  const shortage = lineOf(state, now)[0]?.shortage
+  if (shortage) return SHORTAGE_TEXT[shortage]
+  return longestText(state.running.filter(r => now - r.since < COUNTED_MS), now, r => {
+    const name = shortNameOf(r.name)
+    return `${r.command}${name ? ` (${name})` : ''} running`
+  })
 }
 
 export const without = (state: HeavyState, id: string): HeavyState => ({ ...state, running: state.running.filter(r => r.id !== id), waiting: state.waiting.filter(w => w.id !== id) })

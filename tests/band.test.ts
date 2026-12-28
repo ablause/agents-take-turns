@@ -29,7 +29,18 @@ test('the band shows the room, its own slots first and its place in line', () =>
   expect(model?.gauge).toEqual({ freeGb: 8, usableGb: 25.6, share: 1 - 8192 / 26_214.4, isFull: false })
   expect(model?.rows[0]).toEqual({ resource: 'ios-simulator', held: 2, max: 6, isOwn: true, holders: ['you T1, 12 min', 'beta'], queued: 0 })
   expect(model?.held).toEqual([{ resource: 'ios-simulator', label: 'T1' }])
-  expect(model?.queued).toEqual([{ resource: 'android-emulator', label: 'T2', position: 2 }])
+  expect(model?.queued).toEqual([{ resource: 'android-emulator', label: 'T2', position: 2, reason: '' }])
+})
+
+test('the place in line says who holds the slot and since when, or what the machine lacks', () => {
+  const me = { session: 'a', name: 'alpha', since: 2 }
+  const beta = { session: 'b', name: 'beta', since: 3 * 60_000 }
+  const held = bandModelOf(view({ db: { capacity: 1, holders: [beta], queue: [me] } }))
+  expect(held?.queued[0]?.reason).toBe('held by beta for 12 min')
+  expect(held?.rows[0]?.holders).toEqual([])
+  const short = bandModelOf({ ...view({ 'ios-simulator': { capacity: 6, holders: [beta], queue: [me], scale: ios } }), room: { memoryMb: 1000, cores: 4 } })
+  expect(short?.queued[0]?.reason).toBe('memory is low')
+  expect(short?.rows[0]?.holders).toEqual(['beta'])
 })
 
 test('sessions waiting on the machine show the band to everyone, the gauge marked full', () => {

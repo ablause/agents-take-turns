@@ -133,6 +133,33 @@ export function removeIn(all: Locks, resource: string, session: string): { next:
 
 export const nameOf = (h: Holder) => (h.label ? `${h.name} (${h.label})` : h.name)
 
+const NAME_LENGTH = 32
+
+/** A name cut to fit in one line; empty when there is none to show. */
+export const shortNameOf = (name: string | undefined): string => {
+  const letters = [...(name ?? '').replace(/\s+/g, ' ').trim()]
+  return letters.length > NAME_LENGTH ? `${letters.slice(0, NAME_LENGTH - 1).join('').trimEnd()}…` : letters.join('')
+}
+
+/** What the machine lacks when no holder is what a waiter waits for. */
+export type Shortage = 'memory' | 'cores'
+export const SHORTAGE_TEXT: Record<Shortage, string> = { memory: 'memory is low', cores: 'the cores are busy' }
+
+/** The entry there longest as `textOf` words it, since when, and how many more there are. Empty without any. */
+export function longestText<T extends { since?: number }>(entries: readonly T[], now: number, textOf: (entry: T) => string): string {
+  const [first, ...others] = [...entries].sort((x, y) => (x.since ?? now) - (y.since ?? now))
+  if (!first) return ''
+  const spent = first.since === undefined ? '' : now - first.since < 60_000 ? ' for less than 1 min' : ` for ${spentOf(now - first.since)}`
+  return `${textOf(first)}${spent}${others.length ? `, +${others.length}` : ''}`
+}
+
+/** What a session queued on `lock` waits for: its holders, or what the machine lacks when a budgeted lock has slots left. */
+export function waitReasonOf(lock: Lock | undefined, now: number, shortage?: Shortage): string {
+  if (!lock) return ''
+  if (lock.scale && lock.holders.length < lock.scale.max) return shortage ? SHORTAGE_TEXT[shortage] : ''
+  return longestText(lock.holders, now, h => `held by ${shortNameOf(h.name) || 'an unnamed session'}`)
+}
+
 export type Budget = { totalMb: number; freeMb: number; load: number; cores: number }
 
 /** A slot granted this recently has not booted its device yet, so its cost is not in the free memory: it is reserved. */
@@ -157,7 +184,8 @@ export function roomOf(all: Locks, budget: Budget, now: number): Room {
   }
 }
 
-const fits = (scale: LockScale, room: Room) => (scale.memoryMb ?? 0) <= room.memoryMb && (scale.cores ?? 0) <= room.cores
+const shortageOf = (scale: LockScale, room: Room): Shortage | undefined =>
+  (scale.memoryMb ?? 0) > room.memoryMb ? 'memory' : (scale.cores ?? 0) > room.cores ? 'cores' : undefined
 
 /** Every session waiting on a budgeted lock, whatever its resource, in the order it asked. */
 export const budgetQueueOf = (all: Locks): { resource: string; holder: Holder }[] =>
@@ -169,8 +197,9 @@ export const budgetQueueOf = (all: Locks): { resource: string; holder: Holder }[
  * Grants the budgeted waiters in the order they asked, across resources, while the machine's room covers each one.
  * The first that does not fit stops the line, so a costly slot is never passed forever by cheaper ones; one whose
  * lock is at its max waits on that lock, not on the machine, and is passed. Without a measure, only the max counts.
+ * `shortage` is what stopped the line.
  */
-export function admitIn(all: Locks, room: Room | null, now: number): { next: Locks; promoted: { resource: string; holder: Holder }[] } {
+export function admitIn(all: Locks, room: Room | null, now: number): { next: Locks; promoted: { resource: string; holder: Holder }[]; shortage?: Shortage } {
   let next = all
   let left = room
   const promoted: { resource: string; holder: Holder }[] = []
@@ -178,7 +207,8 @@ export function admitIn(all: Locks, room: Room | null, now: number): { next: Loc
     const lock = next[resource] as Lock
     const scale = lock.scale as LockScale
     if (lock.holders.length >= scale.max) continue
-    if (left && !fits(scale, left)) break
+    const shortage = left ? shortageOf(scale, left) : undefined
+    if (shortage) return { next, promoted, shortage }
     if (left) left = { memoryMb: left.memoryMb - (scale.memoryMb ?? 0), cores: left.cores - (scale.cores ?? 0) }
     const granted = { ...holder, since: now, waitedMs: holder.since === undefined ? 0 : now - holder.since }
     next = { ...next, [resource]: { ...lock, capacity: scale.max, holders: [...lock.holders, granted], queue: lock.queue.filter(q => !isSame(q, holder)) } }

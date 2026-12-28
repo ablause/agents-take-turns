@@ -69,10 +69,41 @@ test('a waiting Codex acquire answers still queued past its wait, and the same c
   await respond(a, { action: 'define', resource: 'db', capacity: 1 })
   await respond(a, { action: 'acquire', resource: 'db' })
   const x = m.codex(41, 10_000)
-  expect(await respond(x, { action: 'acquire', resource: 'db', label: 'T1' })).toContain('db still queued, 0 ahead')
+  expect(await respond(x, { action: 'acquire', resource: 'db', label: 'T1' })).toBe(
+    'db still queued, 0 ahead, held by claude-a for less than 1 min: your place is kept after 0 min of waiting. Do not use db yet; call acquire again with the same resource and label to go on waiting.',
+  )
   await respond(m.codex(42, 4_000), { action: 'acquire', resource: 'db' })
   const table = (await x.readShared('locks')) as { db: { queue: { session: string }[] } }
   expect(table.db.queue.map(q => q.session)).toEqual(['codex:41', 'codex:42'])
+})
+
+test('a queued acquire says who holds the slot and since when, in Claude and in Codex', async () => {
+  const m = machine()
+  const a = m.claude('claude-a')
+  await respond(a, { action: 'define', resource: 'db', capacity: 1 })
+  await respond(a, { action: 'acquire', resource: 'db' })
+  m.clock.now += 12 * 60_000
+  expect(await respond(m.claude('claude-b'), { action: 'acquire', resource: 'db' })).toStartWith('db queued, 0 ahead, held by claude-a for 12 min: do not use it yet')
+  const told: string[] = []
+  await respond({ ...m.codex(41, 2_000), progress: text => void told.push(text) }, { action: 'acquire', resource: 'db' })
+  expect(told).toEqual(['db: queued, 1 ahead, held by claude-a for 12 min; waiting for 0 min so far'])
+})
+
+test('a queued acquire says the machine is short of memory rather than name a holder', async () => {
+  const m = machine()
+  const measured = (o: Ops): Ops => ({
+    ...o,
+    run: async (argv, timeoutMs) => {
+      if (argv[0] === 'sysctl') return { exitCode: 0, stdout: '{ 1.00 1.00 1.00 }\n8\n17179869184\n' }
+      if (argv[0] === 'memory_pressure') return { exitCode: 0, stdout: 'System-wide memory free percentage: 50%' }
+      return o.run(argv, timeoutMs)
+    },
+  })
+  const a = measured(m.claude('claude-a'))
+  await respond(a, { action: 'define', resource: 'sim', capacity: 3, memoryGb: 4 })
+  expect(await respond(a, { action: 'acquire', resource: 'sim' })).toContain('granted')
+  expect(await respond(measured(m.claude('claude-b')), { action: 'acquire', resource: 'sim' })).toStartWith('sim queued, 0 ahead, memory is low:')
+  expect(await respond(measured(m.codex(41, 2_000)), { action: 'acquire', resource: 'sim' })).toStartWith('sim still queued, 1 ahead, memory is low:')
 })
 
 test('a Claude session granted from Codex is marked untold, and its own sweep tells it once', async () => {

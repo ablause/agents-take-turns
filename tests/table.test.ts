@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { acquireIn, admitIn, budgetOf, builtInLockOf, linuxBudgetOf, resourceNameOf, withBuiltIns, deadHoldersOf, defineIn, guardVerdictOf, historyStatsOf, historyWith, HISTORY_SIZE, longHeldOf, LONG_HOLD_MS, releaseIn, removeIn, roomOf } from '../hooks/table'
+import { acquireIn, admitIn, budgetOf, builtInLockOf, linuxBudgetOf, resourceNameOf, waitReasonOf, withBuiltIns, deadHoldersOf, defineIn, guardVerdictOf, historyStatsOf, historyWith, HISTORY_SIZE, longHeldOf, LONG_HOLD_MS, releaseIn, removeIn, roomOf } from '../hooks/table'
 
 const one = { simulator: { capacity: 1, holders: [], queue: [] } }
 const a = { session: 'a', name: 'alpha', since: 0 }
@@ -242,4 +242,22 @@ test('the guards read what the shell runs, not the text it carries', () => {
   expect(guardVerdictOf({}, 'bash -c "xcrun simctl boot 1234"', 'a', 'locks')).toContain('needs a ios-simulator slot')
   expect(guardVerdictOf({}, "eval 'xcrun simctl boot 1234'", 'a', 'locks')).toContain('needs a ios-simulator slot')
   expect(guardVerdictOf({}, "zsh <<'EOF'\nxcrun simctl boot 1234\nEOF", 'a', 'locks')).toContain('needs a ios-simulator slot')
+})
+
+test('a wait names the holder there longest, how many more there are, and reads well without a name or a time', () => {
+  const now = 65 * 60_000
+  const heldBy = (...holders: { session: string; name: string; since?: number }[]) => waitReasonOf({ capacity: holders.length, holders, queue: [] }, now)
+  expect(heldBy(a)).toBe('held by alpha for 1 h 05')
+  expect(heldBy({ ...c, since: 60 * 60_000 }, { ...b, since: 53 * 60_000 }, { ...a, since: 64.5 * 60_000 })).toBe('held by beta for 12 min, +2')
+  expect(heldBy({ session: 'x', name: ' ', since: 60 * 60_000 })).toBe('held by an unnamed session for 5 min')
+  expect(heldBy({ session: 'x', name: 'old' })).toBe('held by old')
+  expect(heldBy({ session: 'x', name: 'Fix the login screen\nand every form behind it', since: now })).toBe('held by Fix the login screen and every… for less than 1 min')
+})
+
+test('a wait on the machine says memory or cores, one on a full budgeted lock names its holder', () => {
+  const waiting = (max: number) => ({ sim: { capacity: max, holders: [a], queue: [{ ...b, since: 1 }], scale: { max, memoryMb: 4096, cores: 2 } } })
+  const reason = (max: number, room: { memoryMb: number; cores: number }) => waitReasonOf(waiting(max).sim, 12 * 60_000, admitIn(waiting(max), room, 12 * 60_000).shortage)
+  expect(reason(2, { memoryMb: 1000, cores: 8 })).toBe('memory is low')
+  expect(reason(2, { memoryMb: 9000, cores: 1 })).toBe('the cores are busy')
+  expect(reason(1, { memoryMb: 1000, cores: 1 })).toBe('held by alpha for 12 min')
 })

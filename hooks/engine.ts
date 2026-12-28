@@ -21,11 +21,12 @@ import {
   resourceNameOf,
   roomOf,
   untoldOf,
+  waitReasonOf,
   withBuiltIns,
   withHolder,
 } from './table'
 import { HEAVY_RESOURCE } from './heavy'
-import type { AgentRow, Budget } from './table'
+import type { AgentRow, Budget, Shortage } from './table'
 
 export type Run = { exitCode: number; stdout: string }
 
@@ -219,15 +220,15 @@ export async function release(o: Ops, resource: string, slot: { session: string;
   const { released, promoted, holds } = await changeLocks(o, all => releaseIn(all, resource, slot, now))
   await record(o, holds)
   if (released.length === 0) return []
-  return [{ resource, released, granted: [...(await grant(o, resource, promoted)), ...(await admit(o))] }]
+  return [{ resource, released, granted: [...(await grant(o, resource, promoted)), ...(await admit(o)).granted] }]
 }
 
-/** Grants every budgeted waiter the machine has room for now, across resources, and tells each. */
-async function admit(o: Ops, self?: Holder): Promise<Holder[]> {
-  if (budgetQueueOf(await loadLocks(o)).length === 0) return []
+/** Grants every budgeted waiter the machine has room for now, across resources, and tells each; `shortage` is what the next one lacks. */
+async function admit(o: Ops, self?: Holder): Promise<{ granted: Holder[]; shortage?: Shortage }> {
+  if (budgetQueueOf(await loadLocks(o)).length === 0) return { granted: [] }
   const budget = await machineBudget(o)
   const now = await o.now()
-  const { promoted } = await changeLocks(o, all => admitIn(all, budget ? roomOf(all, budget, now) : null, now))
+  const { promoted, shortage } = await changeLocks(o, all => admitIn(all, budget ? roomOf(all, budget, now) : null, now))
   const granted: Holder[] = []
   let isLost = false
   for (const { resource, holder } of promoted) {
@@ -237,7 +238,9 @@ async function admit(o: Ops, self?: Holder): Promise<Holder[]> {
     if (told.length === 0) isLost = true
   }
   // A grant that reached nobody freed its slot without promoting anyone: the machine's room goes to the next in line.
-  return isLost ? [...granted, ...(await admit(o, self))] : granted
+  if (!isLost) return { granted, shortage }
+  const again = await admit(o, self)
+  return { ...again, granted: [...granted, ...again.granted] }
 }
 
 export async function releaseSession(o: Ops, session: string): Promise<Release[]> {
@@ -352,7 +355,7 @@ async function define(o: Ops, resource: string, input: Input): Promise<string> {
   const isBudgeted = (input.memoryGb ?? 0) > 0 || (input.cores ?? 0) > 0
   const scale = isBudgeted ? { max: capacity, ...(input.memoryGb ? { memoryMb: Math.round(input.memoryGb * 1024) } : {}), ...(input.cores ? { cores: input.cores } : {}) } : null
   const { promoted } = await changeLocks(o, all => defineIn(all, resource, capacity, now, scale, input.guard))
-  const granted = [...(await grant(o, resource, promoted)), ...(await admit(o))]
+  const granted = [...(await grant(o, resource, promoted)), ...(await admit(o)).granted]
   const cost = [input.memoryGb ? `${input.memoryGb} GB` : '', input.cores ? `${input.cores} cores` : ''].filter(Boolean).join(' and ')
   const sizing = isBudgeted ? `, up to ${capacity} slots of ${cost} each, granted from the machine's memory and cores shared with every budgeted resource` : `, capacity ${capacity}`
   return `${resource} defined${sizing}${granted.length ? `, granted to ${granted.map(nameOf).join(', ')}` : ''}`
@@ -367,29 +370,37 @@ function aheadOf(all: Locks, resource: string, holder: Holder): number {
   return lock.scale ? budgetQueueOf(all).findIndex(w => isSlot(w.holder, holder)) : lock.queue.findIndex(q => isSlot(q, holder))
 }
 
+/** Where a waiter stands and what it waits for, in the words of every answer. */
+const standingText = (all: Locks, resource: string, ahead: number, now: number, shortage?: Shortage) => {
+  const reason = waitReasonOf(all[resource], now, shortage)
+  return `${ahead} ahead${reason && `, ${reason}`}`
+}
+
 const grantedText = (resource: string) => `${resource} granted: it is yours until you release it`
 
 async function acquire(o: Ops, resource: string, label: string): Promise<string> {
-  const holder: Holder = { session: await o.id(), name: await o.name(), ...(label ? { label } : {}), ...(o.agent ? { agent: o.agent } : {}), ...(o.pid !== undefined ? { pid: o.pid } : {}), since: await o.now() }
+  const now = await o.now()
+  const holder: Holder = { session: await o.id(), name: await o.name(), ...(label ? { label } : {}), ...(o.agent ? { agent: o.agent } : {}), ...(o.pid !== undefined ? { pid: o.pid } : {}), since: now }
   const queued = await changeLocks(o, all => acquireIn(all, resource, holder))
-  let { outcome, ahead } = queued
+  let { outcome, ahead, next: all } = queued
+  let shortage: Shortage | undefined
   if (outcome === 'queued' && queued.next[resource]?.scale) {
-    await admit(o, holder)
-    const all = await loadLocks(o)
+    shortage = (await admit(o, holder)).shortage
+    all = await loadLocks(o)
     if (all[resource]?.holders.some(h => isSlot(h, holder))) outcome = 'granted'
     else ahead = aheadOf(all, resource, holder)
   }
   if (outcome === 'unknown') return `${resource} is not defined: "list" shows the resources, "define" adds one`
   if (outcome === 'granted') return grantedText(resource)
-  if (o.waitMs !== undefined) return waitForGrant(o, resource, holder)
-  return `${resource} queued, ${ahead} ahead: do not use it yet, end your turn on "Waiting on ${resource}${label ? ` for ${label}` : ''}"; a GRANTED ${resource} message wakes you`
+  if (o.waitMs !== undefined) return waitForGrant(o, resource, holder, shortage)
+  return `${resource} queued, ${standingText(all, resource, ahead, now, shortage)}: do not use it yet, end your turn on "Waiting on ${resource}${label ? ` for ${label}` : ''}"; a GRANTED ${resource} message wakes you`
 }
 
 /**
  * Holds the call until the slot is granted, for hosts that cannot be woken by a message. Past `waitMs` it answers
  * still queued and keeps the place: the same acquire, called again, goes on waiting from there.
  */
-async function waitForGrant(o: Ops, resource: string, holder: Holder): Promise<string> {
+async function waitForGrant(o: Ops, resource: string, holder: Holder, shortage?: Shortage): Promise<string> {
   const start = await o.now()
   for (;;) {
     const all = await loadLocks(o)
@@ -398,14 +409,14 @@ async function waitForGrant(o: Ops, resource: string, holder: Holder): Promise<s
     if (lock.holders.some(h => isSlot(h, holder))) return grantedText(resource)
     if (!lock.queue.some(q => isSlot(q, holder))) return `${resource}: this session's place in line was released; call acquire again to queue`
     const now = await o.now()
-    const ahead = aheadOf(all, resource, holder)
+    const standing = standingText(all, resource, aheadOf(all, resource, holder), now, shortage)
     const minutes = Math.floor((now - start) / 60_000)
     if (now - start >= (o.waitMs ?? 0)) {
-      return `${resource} still queued, ${ahead} ahead, after ${minutes} min: your place is kept. Do not use ${resource} yet; call acquire again with the same resource and label to go on waiting.`
+      return `${resource} still queued, ${standing}: your place is kept after ${minutes} min of waiting. Do not use ${resource} yet; call acquire again with the same resource and label to go on waiting.`
     }
-    o.progress?.(`${resource}: queued, ${ahead} ahead, ${minutes} min so far`)
+    o.progress?.(`${resource}: queued, ${standing}; waiting for ${minutes} min so far`)
     await o.sleep(WAIT_POLL_MS)
-    if (lock.scale && (await isDue(o, ADMIT_KEY, ADMIT_MS, await o.now()))) await admit(o, holder)
+    if (lock.scale && (await isDue(o, ADMIT_KEY, ADMIT_MS, await o.now()))) shortage = (await admit(o, holder)).shortage
     if (await isDue(o, SWEEP_KEY, ADMIT_MS, await o.now())) await freeDead(o)
   }
 }
