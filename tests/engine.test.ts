@@ -1,5 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
+import { resultOf } from '../codex/result'
 import { release, releaseByPerson, respond, sharedDirOf, sweep } from '../hooks/engine'
 import type { Ops, Run } from '../hooks/engine'
 
@@ -8,11 +9,14 @@ function machine() {
   const files = new Map<string, unknown>()
   const clock = { now: 1_000_000, onSleep: async () => {} }
   const running = new Set<number>()
+  /** How the next `ps` ends in place of answering, as `execFile` reports it. */
+  const probe: { failure?: { error: object; stdout: string } } = {}
   let mutex = false
   const run = async (argv: string[]): Promise<Run> => {
     if (argv[0] === 'mkdir') return mutex ? { exitCode: 1, stdout: '' } : ((mutex = true), { exitCode: 0, stdout: '' })
     if (argv[0] === 'rmdir') return (mutex = false), { exitCode: 0, stdout: '' }
     if (argv[0] === 'ps') {
+      if (probe.failure) return resultOf(probe.failure.error, probe.failure.stdout)
       const alive = (argv[argv.length - 1] ?? '').split(',').map(Number).filter(pid => running.has(pid))
       return { exitCode: alive.length ? 0 : 1, stdout: alive.map(pid => `${pid}\n`).join('') }
     }
@@ -46,7 +50,7 @@ function machine() {
     agents: async () => [{ sessionId: 'claude-a', state: 'working' }, { sessionId: 'claude-b', state: 'working' }],
   })
   const codex = (pid: number, waitMs = 60_000): Ops => (running.add(pid), { ...base(`codex:${pid}`), pid, waitMs, queued: new Map() })
-  return { files, clock, running, sent, submitted, claude, codex }
+  return { files, clock, running, probe, sent, submitted, claude, codex }
 }
 
 test('a Codex session waits in its acquire call until a Claude session releases, and is sent nothing', async () => {
@@ -133,6 +137,51 @@ test('a Codex holder whose process is gone is freed once someone waits, and a li
   expect(await respond(a, { action: 'release', resource: 'db', holder: 'codex:41' })).toContain('still running')
   m.running.delete(41)
   expect(await respond(a, { action: 'release', resource: 'db', holder: 'codex:41' })).toBe('db released, granted to claude-a')
+})
+
+const UNRUN = [
+  { how: 'timed out', error: { killed: true, code: null, signal: 'SIGTERM' }, stdout: '' },
+  { how: 'timed out after part of its answer', error: { killed: true, code: null, signal: 'SIGTERM' }, stdout: '42\n' },
+  { how: 'timed out yet exited with a code', error: { killed: true, code: 1, signal: null }, stdout: '' },
+  { how: 'is missing', error: { code: 'ENOENT' }, stdout: '' },
+]
+
+for (const { how, error, stdout } of UNRUN) {
+  test(`a live Codex holder keeps its slot when ps ${how}`, async () => {
+    const m = machine()
+    const a = m.claude('claude-a')
+    await respond(m.codex(41), { action: 'acquire', resource: 'port:8081' })
+    await respond(a, { action: 'acquire', resource: 'port:8081' })
+    m.probe.failure = { error, stdout }
+    await sweep(a)
+    expect(await respond(a, { action: 'release', resource: 'port:8081', holder: 'codex:41' })).toContain('still running')
+    const table = (await a.readShared('locks')) as Record<string, { holders: { session: string }[] }>
+    expect(table['port:8081']?.holders.map(h => h.session)).toEqual(['codex:41'])
+  })
+}
+
+test('a ps that ran and found no process exits with a code, and frees the gone holder', async () => {
+  const m = machine()
+  const a = m.claude('claude-a')
+  await respond(m.codex(41), { action: 'acquire', resource: 'port:8081' })
+  await respond(a, { action: 'acquire', resource: 'port:8081' })
+  m.probe.failure = { error: { killed: false, code: 1, signal: null }, stdout: '' }
+  await sweep(a)
+  const table = (await a.readShared('locks')) as Record<string, { holders: { session: string }[] }>
+  expect(table['port:8081']?.holders.map(h => h.session)).toEqual(['claude-a'])
+})
+
+test('a mkdir that could not run is tried again, and the table changes under the mutex', async () => {
+  const m = machine()
+  const x = m.codex(41)
+  const logs: string[] = []
+  let tries = 0
+  const run: Ops['run'] = async (argv, timeoutMs) => {
+    if (argv[0] === 'mkdir' && ++tries === 1) return resultOf({ killed: true, code: null, signal: 'SIGTERM' }, '')
+    return x.run(argv, timeoutMs)
+  }
+  await respond({ ...x, run, log: text => void logs.push(text) }, { action: 'acquire', resource: 'port:8081' })
+  expect(logs.filter(text => text.includes('not taken'))).toEqual([])
 })
 
 test('a Codex session shares the built-in devices and ports, and the heavy commands are not its line', async () => {

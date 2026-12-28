@@ -3,12 +3,16 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { join } from 'node:path'
 import { sharedDirOf } from '../hooks/engine'
 import type { Ops, Run } from '../hooks/engine'
+import { resultOf } from './result'
 
 export const run: Ops['run'] = (argv, timeoutMs) =>
-  new Promise<Run>(resolve =>
+  new Promise<Run>((resolve, reject) =>
     execFile(argv[0] ?? '', argv.slice(1), { timeout: timeoutMs }, (error, stdout) => {
-      const code = (error as { code?: unknown } | null)?.code
-      resolve({ exitCode: error ? (typeof code === 'number' ? code : 1) : 0, stdout: String(stdout ?? '') })
+      try {
+        resolve(resultOf(error, String(stdout ?? '')))
+      } catch (failure) {
+        reject(failure)
+      }
     }),
   )
 
@@ -36,8 +40,8 @@ export function nodeFiles(dir = sharedDirOf(process.env)): Pick<Ops, 'readShared
 export async function codexPidOf(from = process.pid): Promise<number> {
   let pid = from
   for (let depth = 0; depth < 16 && pid > 1; depth++) {
-    const ps = await run(['ps', '-o', 'ppid=,comm=', '-p', String(pid)], 2000)
-    const found = /^\s*(\d+)\s+(.+?)\s*$/.exec(ps.stdout)
+    const ps = await run(['ps', '-o', 'ppid=,comm=', '-p', String(pid)], 2000).catch(() => null)
+    const found = /^\s*(\d+)\s+(.+?)\s*$/.exec(ps?.stdout ?? '')
     if (!found) break
     if (pid !== from && /(^|\/)codex[^/]*$/.test(found[2] ?? '')) return pid
     pid = Number(found[1])
