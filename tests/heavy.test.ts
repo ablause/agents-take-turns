@@ -123,9 +123,13 @@ test('process times are read in every form ps writes them', () => {
   expect(processesOf('  1 0 1:02.50 a\n2 1 01:00:01 /b/c d\n3 1 2-00:00:00 e\nnoise').map(p => [p.pid, p.seconds, p.program])).toEqual([[1, 62.5, 'a'], [2, 3601, 'c'], [3, 172_800, 'e']])
 })
 
+let machines = 0
+
 /** Several sessions of one machine on one store: each Bash call is made by the session `as` named, its command ending when the test says. */
 function machine(on: On, atStart?: HeavyState) {
-  const clock = mock.clock(on, { now: 1_000_000 })
+  // The commands a test leaves running free their places once it is over, maybe during the next one: with a clock
+  // of its own, no two tests give a command the same id.
+  const clock = mock.clock(on, { now: atStart ? 1_000_000 : 1_000_000 * (++machines + 1) })
   let heavy: unknown = atStart
   const outage = { isOn: false }
   on('store.get', { key: 'heavy' }, (_$, e, next) => {
@@ -200,6 +204,7 @@ function machine(on: On, atStart?: HeavyState) {
     bash: async ($: Engine, session: number, command: string, isBackground = false, timeout = 7_200_000) => {
       pid = session
       const call = $.tool.run({ tool: 'Bash', command, description: `s${session}`, ...(isBackground ? { run_in_background: true, timeout } : {}) } as never) as Promise<{ deny?: string }>
+      call.catch(() => {})
       await clock.advance(0)
       return { call }
     },
