@@ -85,7 +85,7 @@ function handle(message: Message): void {
     return reply(id, {
       protocolVersion: typeof params.protocolVersion === 'string' ? params.protocolVersion : '2025-06-18',
       capabilities: { tools: {} },
-      serverInfo: { name: 'agents-take-turns', version: '0.5.0' },
+      serverInfo: { name: 'agents-take-turns', version: '0.5.1' },
       instructions: INSTRUCTIONS,
     })
   }
