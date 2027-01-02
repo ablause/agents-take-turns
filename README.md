@@ -42,8 +42,8 @@ waits in line instead of colliding with the other. Every session that loads the 
 - one tool, `mcp__agents-take-turns__locks`, to acquire and release a resource, and to define new ones;
 - a skill, `shared-resources`, that tells Claude to take its turn before it touches the simulator, the
   emulator or a fixed port, and to release it when done;
-- a wake-up: a queued session ends its turn, and the session that frees the slot sends it `GRANTED <resource>`
-  directly, so nobody polls;
+- a wake-up: a queued session ends its turn, and a `GRANTED <resource>` message starts its next one within thirty
+  seconds of the slot being freed, whatever the permission mode of each session, so Claude never polls;
 - Bash guards: booting or creating a device (`simctl boot`, `simctl create`, `emulator -avd`) runs only in a
   session that holds a slot, and a command that acts on every session's device at once (`simctl shutdown all`,
   `adb kill-server`) is refused while another session uses that device;
@@ -120,7 +120,7 @@ The actions:
   served in the order sessions asked, so an emulator is never passed forever by cheaper simulators. The line
   is checked again every thirty seconds while someone waits, since memory frees as a device shuts down
   rather than at its release.
-- `release` frees the slot and tells the next session in line. `list` and `remove` do what they say. When you
+- `release` frees the slot and grants it to the next session in line. `list` and `remove` do what they say. When you
   release a slot or leave a line yourself, from `/locks`, Claude is told, so it stops using it or waiting for it.
 - `history` gives, per resource, how many holds, how many queued first, and the median and 90th percentile
   wait and hold in minutes over the last 500 released slots: what to size a capacity or `memoryGb` on.
@@ -128,8 +128,9 @@ The actions:
 A slot is held by a session (its id, its name as `claude agents` lists it, and an optional label such as a
 task id). Subagents of a session share its id: a slot one of them takes is labelled by its own loop, the
 `GRANTED` for it goes to that loop, and a guarded command passes only for that loop and the subagents it
-spawned. A background session paused by its supervisor keeps its slots, since a message brings it back. A
-session that has held a slot for 45 minutes is asked, once per hold, whether it still needs it.
+spawned. A background session paused by its supervisor keeps its slots, since it can be opened again; one
+paused while it waits loses its turn to the next in line, within about three minutes. A session that has held a
+slot for 45 minutes is asked, once per hold, whether it still needs it.
 
 ### Default guards
 
@@ -243,16 +244,20 @@ Codex cannot be woken by a message, so it works differently from the mod in four
 - There is no band, and no reminder after a long hold.
 - Its [heavy commands](#heavy-commands) start at once; their load still counts for the Claude Code sessions that wait.
 
-A Claude Code session granted a slot by a Codex release is not messaged at once: its own sweep, every thirty
-seconds, sends it the `GRANTED`.
-
 ## How it works
 
 The table and the history of released slots live in `~/.local/state/machine-locks` (`MACHINE_LOCKS_DIR`
 overrides it), the mod's former name, kept so that no session is left with a table of its own. Both are written whole
 through a rename, so every Claude Code and Codex session on the machine reads the same ones. Every change holds
 `/tmp/claude-machine-locks.mutex`, created by `mkdir`; one left by a session killed mid-change is taken over after ten
-seconds. The pure logic (queue, budget, guards, history) is in
+seconds.
+
+A session that grants a slot to another one marks it in the table, and the other session finds the mark on its own
+check, every thirty seconds, and tells itself. It is not sent a message: Claude Code holds one between two sessions in
+different permission modes until a person approves it. A session still open on version 0.5.1 or older does send one, so a
+slot it frees can still go unheard; once every session has been started again, none can.
+
+The pure logic (queue, budget, guards, history) is in
 `hooks/table.ts`, the lock engine that runs it against a host in `hooks/engine.ts`; `hooks/register.tsx` wires
 it to Claude Code's tool, hooks and band, and `codex/` to Codex.
 

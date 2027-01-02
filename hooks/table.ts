@@ -280,9 +280,9 @@ export function longHeldOf(all: Locks, session: string, now: number, alerted: Re
 }
 
 /** A row of `claude agents --json --all`. */
-export type AgentRow = { sessionId?: string; name?: string; state?: string | null }
+export type AgentRow = { sessionId?: string; name?: string; state?: string | null; pid?: number | null }
 
-/** A failed background session never runs again on its own; a paused one comes back on a message, so it still holds. */
+/** A failed background session never runs again on its own; a paused one can be opened again, so it still holds. */
 const isFailed = (row: AgentRow) => row.state === 'failed'
 
 export const liveSessionsOf = (rows: readonly AgentRow[]) => new Set(rows.filter(r => r.sessionId && !isFailed(r)).map(r => r.sessionId as string))
@@ -291,12 +291,14 @@ export const liveSessionsOf = (rows: readonly AgentRow[]) => new Set(rows.filter
  * The holders nobody would ever release. A failed session's slot is freed whether or not someone waits on it. A
  * session that is not listed may only have had its process stopped between two turns by the app that hosts it, so
  * its slot is freed once someone waits. A Codex holder is gone when its process is, and is freed once someone waits
- * too. No Claude holder is gone while `claude agents` cannot be read (`rows` null).
+ * too. A slot still untold is freed the same way when its session is listed but has no process: nothing runs there
+ * to find the grant. No Claude holder is gone while `claude agents` cannot be read (`rows` null).
  */
 export function deadHoldersOf(all: Locks, rows: readonly AgentRow[] | null, alivePids: ReadonlySet<number> = new Set()): { resource: string; holder: Holder }[] {
   const live = liveSessionsOf(rows ?? [])
+  const running = liveSessionsOf((rows ?? []).filter(r => r.pid))
   const failed = new Set((rows ?? []).filter(isFailed).map(r => r.sessionId))
-  const isGone = (h: Holder) => (h.pid !== undefined ? !alivePids.has(h.pid) : rows !== null && !live.has(h.session))
+  const isGone = (h: Holder) => (h.pid !== undefined ? !alivePids.has(h.pid) : rows !== null && !(h.untold ? running : live).has(h.session))
   return Object.entries(all).flatMap(([resource, lock]) =>
     lock.holders.filter(h => isGone(h) && (lock.queue.length > 0 || failed.has(h.session))).map(holder => ({ resource, holder })),
   )
@@ -315,7 +317,16 @@ export function withHolder(all: Locks, resource: string, slot: Slot, patch: Part
   return { ...all, [resource]: { ...lock, holders: lock.holders.map(h => (isSame(h, slot) ? { ...h, ...patch } : h)) } }
 }
 
-/** The slots of `session` granted while it could not be told: its own sweep sends their GRANTED. */
+/** `next`, where every slot that left the line of `all` for a Claude session other than `session` is marked untold. */
+export const untoldIn = (all: Locks, next: Locks, session: string): Locks =>
+  Object.fromEntries(
+    Object.entries(next).map(([resource, lock]) => {
+      const isGrant = (h: Holder) => h.pid === undefined && h.session !== session && (all[resource]?.queue.some(q => isSame(q, h)) ?? false)
+      return [resource, { ...lock, holders: lock.holders.map(h => (isGrant(h) ? { ...h, untold: true } : h)) }]
+    }),
+  )
+
+/** The slots another session's change granted `session`: its own sweep sends their GRANTED. */
 export const untoldOf = (all: Locks, session: string): { resource: string; holder: Holder }[] =>
   Object.entries(all).flatMap(([resource, lock]) => lock.holders.filter(h => h.untold && h.session === session).map(holder => ({ resource, holder })))
 

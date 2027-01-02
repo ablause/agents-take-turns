@@ -92,7 +92,6 @@ const opsOf = ($: EngineInterface): Ops => {
     run,
     log: text => $.ui.log(text, { to: 'debug' }),
     tool: TOOL_ID,
-    send: async (sessionId, text) => (await $.session.send({ to: { sessionId }, text })).isDelivered,
     sendAgent: async (agentId, text) => (await $.session.send({ to: { agentId }, text })).isDelivered,
     submit: text => $.prompt.submit({ text }),
     submitNow: text => $.prompt.submit({ text, wait: false }),
@@ -210,7 +209,8 @@ export const register: Register = on => {
     return next({ ...e, props: { ...e.props, tail: [e.props.tail, footerTextOf(model)].filter(Boolean).join(' · ') } })
   }).catch(($, e, next) => next(e))
 
-  // A GRANTED comes from the session that freed the slot, once the table says so: the band stops saying it waits.
+  // A GRANTED reaches a subagent loop, or comes from a session still on an older version, once the table says so: the
+  // band stops saying it waits.
   on('session.receive', async ($, e, next) => {
     const received = await next(e)
     if (e.text.includes('GRANTED ')) refreshSoon($)
@@ -236,7 +236,6 @@ export const register: Register = on => {
       run,
       log: text => built.ui.log(text, { to: 'debug' }),
       tool: TOOL_ID,
-      send: async (sessionId, text) => (await built.session.send({ to: { sessionId }, text })).isDelivered,
       sendAgent: async (agentId, text) => (await built.session.send({ to: { agentId }, text })).isDelivered,
       submit: text => built.prompt.submit({ text }),
       submitNow: text => built.prompt.submit({ text, wait: false }),
@@ -313,7 +312,7 @@ export const register: Register = on => {
   }).catch(($, e, next) => next(e))
 
   // A session that ends for good frees its slots. A background session paused by its supervisor ends with
-  // `other` and comes back on a message, so it keeps them; a gone one is freed by the sweep once someone waits.
+  // `other` and can be opened again, so it keeps them; a gone one is freed by the sweep once someone waits.
   on('session.end', async ($, e, next) => {
     const o = opsOf($)
     if (e.reason === 'prompt_input_exit' || e.reason === 'clear' || e.reason === 'logout') {

@@ -22,7 +22,6 @@ function machine() {
     }
     return { exitCode: 1, stdout: '' }
   }
-  const sent: { to: string; text: string }[] = []
   const submitted: string[] = []
   const base = (session: string): Ops => {
     const scratch = new Map<string, unknown>()
@@ -45,15 +44,14 @@ function machine() {
   }
   const claude = (session: string): Ops => ({
     ...base(session),
-    send: async (to, text) => (sent.push({ to, text }), true),
     submit: async text => void submitted.push(text),
-    agents: async () => [{ sessionId: 'claude-a', state: 'working' }, { sessionId: 'claude-b', state: 'working' }],
+    agents: async () => [{ sessionId: 'claude-a', state: 'working', pid: 1 }, { sessionId: 'claude-b', state: 'working', pid: 2 }],
   })
   const codex = (pid: number, waitMs = 60_000): Ops => (running.add(pid), { ...base(`codex:${pid}`), pid, waitMs, queued: new Map() })
-  return { files, clock, running, probe, sent, submitted, claude, codex }
+  return { files, clock, running, probe, submitted, claude, codex }
 }
 
-test('a Codex session waits in its acquire call until a Claude session releases, and is sent nothing', async () => {
+test('a Codex session waits in its acquire call until a Claude session releases, and is never marked untold', async () => {
   const m = machine()
   const a = m.claude('claude-a')
   await respond(a, { action: 'define', resource: 'db', capacity: 1 })
@@ -64,7 +62,7 @@ test('a Codex session waits in its acquire call until a Claude session releases,
   }
   expect(await respond(m.codex(41), { action: 'acquire', resource: 'db', label: 'T1' })).toBe('db granted: it is yours until you release it')
   expect(polls).toBe(3)
-  expect(m.sent).toEqual([])
+  expect(JSON.stringify(m.files.get('locks'))).not.toContain('untold')
 })
 
 test('a waiting Codex acquire answers still queued past its wait, and the same call keeps its place', async () => {
@@ -541,7 +539,8 @@ test('a slot the person releases or leaves is told to the loop that had it, and 
   await respond(b, { action: 'acquire', resource: 'db' })
   await releaseByPerson(a, { resource: 'db', label: 'T1' })
   expect(now).toEqual([expect.stringContaining('[agents-take-turns] The person released db T1, which this session held. Stop using it now')])
-  expect(m.sent).toEqual([{ to: 'claude-b', text: expect.stringContaining('GRANTED db:') }])
+  await sweep(b)
+  expect(m.submitted).toEqual([expect.stringContaining('GRANTED db:')])
   await releaseByPerson(a, { resource: 'db', label: 'T1' })
   expect(now).toHaveLength(1)
 
@@ -555,4 +554,90 @@ test('a slot the person releases or leaves is told to the loop that had it, and 
   await respond({ ...a, agent: 'gone' }, { action: 'acquire', resource: 'db', label: 'gone' })
   await releaseByPerson(a, { resource: 'db', label: 'gone' })
   expect(now).toHaveLength(3)
+})
+
+/** `db` held by claude-a, with claude-b next in line. */
+async function bWaits(m: ReturnType<typeof machine>, b: Ops, label = ''): Promise<Ops> {
+  const a = m.claude('claude-a')
+  await respond(a, { action: 'define', resource: 'db', capacity: 1 })
+  await respond(a, { action: 'acquire', resource: 'db' })
+  await respond(b, { action: 'acquire', resource: 'db', ...(label ? { label } : {}) })
+  return a
+}
+
+test('a slot granted by another session to a subagent loop is told to that loop, with its label', async () => {
+  const m = machine()
+  const agents: { to: string; text: string }[] = []
+  const b: Ops = { ...m.claude('claude-b'), sendAgent: async (to, text) => (agents.push({ to, text }), true) }
+  const a = await bWaits(m, { ...b, agent: 'w1' }, 'T2')
+  await release(a, 'db', { session: 'claude-a' })
+  for (let i = 0; i < 2; i++) await sweep(b)
+  expect(agents).toEqual([{ to: 'w1', text: expect.stringContaining('GRANTED db T2:') }])
+  expect(m.submitted).toEqual([])
+})
+
+test('a slot granted by another session to a subagent loop that is gone is told to the main loop, with its label', async () => {
+  const m = machine()
+  const b: Ops = { ...m.claude('claude-b'), sendAgent: async () => false }
+  const a = await bWaits(m, { ...b, agent: 'w1' }, 'T2')
+  await release(a, 'db', { session: 'claude-a' })
+  for (let i = 0; i < 2; i++) await sweep(b)
+  expect(m.submitted).toEqual([expect.stringContaining('GRANTED db T2:')])
+})
+
+test('a paused session that starts again as its slot is about to be freed keeps it', async () => {
+  const m = machine()
+  const b = m.claude('claude-b')
+  const a = await bWaits(m, b)
+  await respond(m.claude('claude-c'), { action: 'acquire', resource: 'db' })
+  await release(a, 'db', { session: 'claude-a' })
+  const rows = async () => {
+    await sweep({ ...b, agents: async () => null })
+    return [{ sessionId: 'claude-b', state: 'done', pid: null }, { sessionId: 'claude-c', state: 'working', pid: 3 }]
+  }
+  await sweep({ ...a, agents: rows })
+  expect(m.submitted).toEqual([expect.stringContaining('GRANTED db:')])
+  expect((m.files.get('locks') as { db: { holders: { session: string }[] } }).db.holders.map(h => h.session)).toEqual(['claude-b'])
+})
+
+test('a grant that is answered or given back while the sweep finds it is not told', async () => {
+  for (const action of ['acquire', 'release']) {
+    const m = machine()
+    const b = m.claude('claude-b')
+    const a = await bWaits(m, b)
+    await release(a, 'db', { session: 'claude-a' })
+    let isFirst = true
+    const racing: Ops = {
+      ...b,
+      readShared: async name => {
+        const read = await b.readShared(name)
+        if (isFirst) {
+          isFirst = false
+          await respond(b, { action, resource: 'db' })
+        }
+        return read
+      },
+    }
+    await sweep(racing)
+    expect(m.submitted).toEqual([])
+  }
+})
+
+test('a grant is marked in the write that makes it, so an acquire asked right then is its only answer', async () => {
+  const m = machine()
+  const b = m.claude('claude-b')
+  const a = await bWaits(m, b)
+  const answers: string[] = []
+  const racing: Ops = {
+    ...a,
+    writeShared: async (name, value) => {
+      await a.writeShared(name, value)
+      if (name === 'locks' && answers.length === 0) answers.push(JSON.stringify(value))
+    },
+  }
+  await release(racing, 'db', { session: 'claude-a' })
+  expect(answers).toEqual([expect.stringContaining('"untold":true')])
+  expect(await respond(b, { action: 'acquire', resource: 'db' })).toContain('granted')
+  await sweep(b)
+  expect(m.submitted).toEqual([])
 })
