@@ -20,6 +20,7 @@ import {
   removeIn,
   resourceNameOf,
   roomOf,
+  untoldIn,
   untoldOf,
   waitReasonOf,
   withBuiltIns,
@@ -53,8 +54,6 @@ export type Ops = {
   tool: string
   /** This session's `codex` process: set in Codex, whose holders are known by it. */
   pid?: number
-  /** Messages another session: absent in Codex, where a Claude session granted a slot is marked untold instead. */
-  send?: (sessionId: string, text: string) => Promise<boolean>
   /** Reaches one subagent of this session, which a message to the session itself would not. */
   sendAgent?: (agentId: string, text: string) => Promise<boolean>
   submit?: (text: string) => Promise<unknown>
@@ -153,10 +152,13 @@ export async function loadLocks(o: Ops): Promise<Locks> {
 
 // A file has no compare-and-set across processes: without the mutex, two sessions that acquire at once both read
 // the same table and the last write drops the other's slot, which then believes it holds one.
+// Every grant to another Claude session is marked in the same write: a message to it would be held, then lost, when
+// the two sessions run in different permission modes, and the send would still answer delivered.
 async function changeLocks<T extends { next: Locks }>(o: Ops, change: (all: Locks) => T): Promise<T> {
   return withMutex(o, async () => {
-    const result = change(await loadLocks(o))
-    await o.writeShared('locks', result.next)
+    const all = await loadLocks(o)
+    const result = change(all)
+    await o.writeShared('locks', untoldIn(all, result.next, await o.id()))
     return result
   })
 }
@@ -185,11 +187,6 @@ async function alivePids(o: Ops, pids: readonly number[]): Promise<Set<number>> 
 const grantText = (o: Ops, resource: string, h: Holder) =>
   `GRANTED ${resource}${h.label ? ` ${h.label}` : ''}: the slot you queued for is yours now. Release it through ${o.tool} as soon as you are done with it.`
 
-async function markUntold(o: Ops, resource: string, h: Holder): Promise<boolean> {
-  await changeLocks(o, all => ({ next: withHolder(all, resource, h, { untold: true }) }))
-  return true
-}
-
 /** Not awaited: the message resolves once it enters a turn, which the caller may be holding up. `onLost` runs when it never entered one. */
 function tellSelf(o: Ops, text: string, onLost?: () => Promise<unknown>): void {
   const send = o.submitNow ?? o.submit
@@ -205,18 +202,16 @@ function tellSelf(o: Ops, text: string, onLost?: () => Promise<unknown>): void {
 }
 
 /**
- * Tells the holder it now has the slot; false when it cannot be reached. A Codex holder reads its grant from the
- * table, and a Claude one granted from Codex is marked for its own sweep to tell. A slot taken from a subagent loop
- * belongs to that loop: only its own session can message it, and another session's grant reaches the session,
- * whose main loop passes it on by its label.
+ * Tells a holder of this session it now has the slot; false when its loop cannot be reached. A Codex holder reads
+ * its grant from the table, and another Claude session's own sweep finds it marked untold. A slot taken from a
+ * subagent loop belongs to that loop, which only its own session can message.
  */
 async function notify(o: Ops, resource: string, h: Holder): Promise<boolean> {
-  if (h.pid !== undefined) return true
+  if (h.pid !== undefined || h.session !== (await o.id())) return true
   const text = grantText(o, resource, h)
   // Marked, it is told again by this session's next sweep.
-  const retry = () => markUntold(o, resource, h)
+  const retry = () => changeLocks(o, all => ({ next: withHolder(all, resource, h, { untold: true }) }))
   try {
-    if (h.session !== (await o.id())) return o.send ? await o.send(h.session, text) : await markUntold(o, resource, h)
     if ((h.agent ?? '') === (o.agent ?? '')) {
       if (o.ownGrants) o.ownGrants.push(text)
       else tellSelf(o, text, retry)
@@ -230,7 +225,7 @@ async function notify(o: Ops, resource: string, h: Holder): Promise<boolean> {
   }
 }
 
-/** Tells each promoted session; one that cannot be reached is gone, so its slot goes on to the next in line. */
+/** Tells each promoted holder of this session; a loop that cannot be reached is gone, so its slot goes on to the next in line. */
 async function grant(o: Ops, resource: string, promoted: Holder[]): Promise<Holder[]> {
   const granted: Holder[] = []
   const pending = [...promoted]
@@ -340,20 +335,33 @@ async function freeDead(o: Ops): Promise<void> {
   if (!Object.values(all).some(l => l.holders.length > 0)) return
   const rows = o.agents ? await o.agents() : null
   const alive = await alivePids(o, holderPidsOf(all))
-  for (const { resource, holder } of deadHoldersOf(all, rows, alive)) {
-    o.log(`agents-take-turns: ${nameOf(holder)} is gone, its ${resource} slot is released`)
-    await release(o, resource, { session: holder.session, label: holder.label ?? '' })
+  const dead = deadHoldersOf(all, rows, alive)
+  for (const { resource, holder } of dead) {
+    const now = await o.now()
+    const freed = await changeLocks(o, table => {
+      // Started again since `claude agents` was read, its session has told itself of the slot.
+      const isStill = table[resource]?.holders.some(h => isSlot(h, holder) && h.since === holder.since && h.untold === holder.untold)
+      return isStill ? releaseIn(table, resource, { session: holder.session, label: holder.label ?? '' }, now) : { next: table, released: [], promoted: [], holds: [] }
+    })
+    if (freed.released.length > 0) o.log(`agents-take-turns: ${nameOf(holder)} is gone, its ${resource} slot is released`)
+    await handOn(o, resource, freed)
   }
+  // The next in line may be gone too.
+  if (dead.length > 0) await freeDead(o)
 }
 
-/** Sends the GRANTED that a Codex session could not: it marked the slot untold for this session to find. */
+/** Sends the GRANTED of each slot another session's change gave this one: it is marked untold for this session to find. */
 async function tellUntold(o: Ops): Promise<void> {
   const session = await o.id()
   for (const { resource, holder } of untoldOf(await loadLocks(o), session)) {
-    await changeLocks(o, all => ({ next: withHolder(all, resource, holder, { untold: undefined }) }))
-    const { untold: _, ...told } = holder
-    if (await notify(o, resource, told)) continue
-    await release(o, resource, { session, label: holder.label ?? '' })
+    const { isUntold } = await changeLocks(o, all => ({
+      next: withHolder(all, resource, holder, { untold: undefined }),
+      isUntold: untoldOf(all, session).some(u => u.resource === resource && isSlot(u.holder, holder)),
+    }))
+    // Released since it was read, or told by the answer to an acquire.
+    if (!isUntold || (await notify(o, resource, holder))) continue
+    // Its loop cannot be reached: the main one knows it by its label.
+    await notify(o, resource, { ...holder, agent: undefined })
   }
 }
 

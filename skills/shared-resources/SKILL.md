@@ -30,7 +30,7 @@ same way; `list` shows every resource.
 2. Granted: go on. Queued: do not touch the resource and end your turn on `Waiting on <resource>` with the label.
    Do not poll and do not sleep: a message starting with `GRANTED <resource>` wakes you when your turn comes.
 3. Release as soon as you are done with it (action `release`, same resource and label): the next session in
-   line is told at once. Shut down the device or stop the server you started before releasing.
+   line is then told. Shut down the device or stop the server you started before releasing.
 
 Every slot of a session is freed when it exits, but a session that keeps a slot it no longer uses makes every
 other session wait.

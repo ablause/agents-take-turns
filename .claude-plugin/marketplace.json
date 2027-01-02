@@ -8,7 +8,7 @@
     {
       "name": "agents-take-turns",
       "source": "./",
-      "description": "Machine-wide locks on exclusive resources (a simulator, a local database, fixed ports, build capacity) that Claude Code sessions queue for, the next in line told GRANTED directly"
+      "description": "Machine-wide locks on exclusive resources (a simulator, a local database, fixed ports, build capacity) that Claude Code sessions queue for, the next in line told GRANTED when its turn comes"
     }
   ],
   "renames": {

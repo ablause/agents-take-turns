@@ -2,8 +2,8 @@
  * A session holding or waiting on one slot. `label` tells two slots of one session apart (`T2#2`) and says what it is for.
  * `since` is when it queued, then when it was granted; `waitedMs` how long it queued before that.
  * `pid` marks a Codex session, known by its `codex` process: it is alive while that process runs, and it reads its
- * grant from the table instead of being sent one. `untold` marks a Claude session granted from Codex, which cannot
- * message it: that session's own sweep tells it.
+ * grant from the table instead of being sent one. `untold` marks a Claude session granted by another one's change:
+ * its own sweep tells it.
  */
 export type MachineLocksHolder = { session: string; name: string; label?: string; since?: number; waitedMs?: number; agent?: string; pid?: number; untold?: boolean }
 
@@ -23,12 +23,12 @@ export type MachineLocksLock = { capacity: number; holders: MachineLocksHolder[]
 
 export type MachineLocksTable = Record<string, MachineLocksLock>
 
-/** The slots freed on one resource, held or queued, and the sessions that were granted them and told so. */
+/** The slots freed on one resource, held or queued, and the sessions that were granted them. */
 export type MachineLocksRelease = { resource: string; released: MachineLocksHolder[]; granted: MachineLocksHolder[] }
 
 /**
  * The machine-wide lock table, for other mods: every call reads the table as every session on the machine shares it.
- * A promoted session is told GRANTED directly; one that cannot be reached is dropped and the next one is tried.
+ * A promoted session tells itself GRANTED within thirty seconds; one that is gone loses the slot to the next in line.
  */
 export type MachineLocks = {
   /** The stored table, plus `ios-simulator` and `android-emulator` as their built-in one-slot locks while nobody has stored them. */

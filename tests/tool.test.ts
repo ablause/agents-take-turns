@@ -44,10 +44,9 @@ function machine(on: On, live: string[] = ['a', 'b', 'c'], sysctl?: { stdout: st
   on('ui.log', () => ({ value: undefined }))
   on('session.end', (_$, e) => ({ sessionId: e.sessionId }))
   const sent: { to: string; text: string }[] = []
-  const unreachable = new Set<string>()
   on('session.send', (_$, e) => {
     sent.push({ to: JSON.stringify(e.to), text: e.text })
-    return [...unreachable].some(s => JSON.stringify(e.to).includes(s)) ? { isDelivered: false as const, reason: 'gone' } : { isDelivered: true as const }
+    return { isDelivered: true as const }
   })
   const prompts: string[] = []
   on('prompt.submit', (_$, e) => {
@@ -57,6 +56,8 @@ function machine(on: On, live: string[] = ['a', 'b', 'c'], sysctl?: { stdout: st
   // The mutex folder, as `mkdir`, `rmdir` and `stat -f %m` see it: the second it was made at, or absent.
   const mutex: { madeAt?: number } = {}
   const runs: string[] = []
+  /** Listed sessions whose process is stopped. */
+  const stopped = new Set<string>()
   on('process.run', (_$, e) => {
     runs.push(e.argv[0] ?? '')
     const done = (exitCode: number, stdout = '') => ({ value: { exitCode, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } })
@@ -80,7 +81,7 @@ function machine(on: On, live: string[] = ['a', 'b', 'c'], sysctl?: { stdout: st
       return done(0)
     }
     if (e.argv[0] === 'stat') return mutex.madeAt === undefined ? done(1) : done(0, `${mutex.madeAt}\n`)
-    const rows = live.map(s => ({ sessionId: s, name: `session-${s}`, state: 'working' }))
+    const rows = live.map(s => ({ sessionId: s, name: `session-${s}`, state: 'working', ...(stopped.has(s) ? {} : { pid: 1 }) }))
     return done(0, e.argv[0] === 'claude' ? JSON.stringify(rows) : e.argv[0] === 'sysctl' ? (sysctl?.stdout ?? '') : (sysctl?.pressure ?? ''))
   })
   const LOCKS_FILE = '/h/.local/state/machine-locks/locks.json'
@@ -89,13 +90,20 @@ function machine(on: On, live: string[] = ['a', 'b', 'c'], sysctl?: { stdout: st
     return text === undefined ? undefined : JSON.parse(text)
   }
   const setTable = (locks: unknown) => void files.set(LOCKS_FILE, JSON.stringify(locks))
-  return { store, table, setTable, clock, sent, prompts, unreachable, mutex, runs, outage, as: (session: string) => void (me = session) }
+  /** What `session` is told once its own sweep comes round. */
+  const toldTo = async (session: string) => {
+    me = session
+    prompts.length = 0
+    await clock.advance(30_000)
+    return prompts.map(p => p.split(':')[0])
+  }
+  return { store, table, setTable, clock, sent, prompts, toldTo, stopped, mutex, runs, outage, as: (session: string) => void (me = session) }
 }
 
 const call = async ($: Engine, input: Record<string, unknown>) =>
   String(((await $.tool.call({ tool: TOOL, ...input } as never)) as { result?: unknown }).result)
 
-test('the second session waits, and is told GRANTED when the first releases', async ($, on) => {
+test('the second session waits, and its own sweep tells it GRANTED once the first releases', async ($, on) => {
   const m = machine(on)
   await $.session.start({ cwd: '/w/a', surface: null, isInteractive: false })
   expect(await call($, { action: 'define', resource: 'simulator', capacity: 1 })).toBe('simulator defined, capacity 1')
@@ -104,9 +112,10 @@ test('the second session waits, and is told GRANTED when the first releases', as
   expect(await call($, { action: 'acquire', resource: 'simulator' })).toContain('queued, 0 ahead')
   m.as('a')
   expect(await call($, { action: 'release', resource: 'simulator' })).toBe('simulator released, granted to session-b')
-  expect(m.sent).toHaveLength(1)
-  expect(m.sent[0]?.to).toContain('b')
-  expect(m.sent[0]?.text).toStartWith('GRANTED simulator:')
+  expect(await m.toldTo('a')).toEqual([])
+  expect(await m.toldTo('b')).toEqual(['[agents-take-turns] GRANTED simulator'])
+  expect(await m.toldTo('b')).toEqual([])
+  expect(m.sent).toEqual([])
 })
 
 test('a session queued for a second slot of its own resource is told GRANTED in the release answer', async ($, on) => {
@@ -121,18 +130,21 @@ test('a session queued for a second slot of its own resource is told GRANTED in 
   expect(m.prompts).toEqual([])
 })
 
-test('a GRANTED that reaches nobody passes the slot to the next in line', async ($, on) => {
-  const m = machine(on)
+test('a slot granted to sessions that no longer run goes on to the next in line that does', async ($, on) => {
+  const m = machine(on, ['a', 'b', 'c'])
   await $.session.start({ cwd: '/w/a', surface: null, isInteractive: false })
   await call($, { action: 'define', resource: 'simulator', capacity: 1 })
   await call($, { action: 'acquire', resource: 'simulator' })
-  m.as('b')
-  await call($, { action: 'acquire', resource: 'simulator' })
-  m.as('c')
-  await call($, { action: 'acquire', resource: 'simulator' })
-  m.unreachable.add('"b"')
+  for (const session of ['closed', 'b', 'c']) {
+    m.as(session)
+    await call($, { action: 'acquire', resource: 'simulator' })
+  }
+  m.stopped.add('b')
   m.as('a')
-  expect(await call($, { action: 'release', resource: 'simulator' })).toBe('simulator released, granted to session-c')
+  expect(await call($, { action: 'release', resource: 'simulator' })).toBe('simulator released, granted to closed')
+  // One sweep goes past both.
+  await m.clock.advance(30_000)
+  expect(await m.toldTo('c')).toEqual(['[agents-take-turns] GRANTED simulator'])
   const table = m.table() as Record<string, { holders: { session: string }[]; queue: unknown[] }>
   expect(table.simulator?.holders.map(h => h.session)).toEqual(['c'])
   expect(table.simulator?.queue).toEqual([])
@@ -162,7 +174,7 @@ test('a session that exits frees its slots and the next in line is told', async 
   await call($, { action: 'acquire', resource: 'simulator' })
   m.as('a')
   await $.session.end({ reason: 'prompt_input_exit', sessionId: 'a' } as never)
-  expect(m.sent.map(s => s.text.split(':')[0])).toEqual(['GRANTED simulator'])
+  expect(await m.toldTo('b')).toEqual(['[agents-take-turns] GRANTED simulator'])
 })
 
 test('a paused background session keeps its slots', async ($, on) => {
@@ -183,7 +195,8 @@ test('the sweep frees a dead holder someone waits on, and warns a long holder on
     build: { capacity: 1, holders: [{ session: 'a', name: 'session-a', since: 1_000_000 }], queue: [] },
   })
   await m.clock.advance(3 * 60_000)
-  expect(m.sent.map(s => s.text.split(':')[0])).toEqual(['GRANTED simulator'])
+  expect(await m.toldTo('b')).toEqual(['[agents-take-turns] GRANTED simulator'])
+  m.as('a')
   await m.clock.advance(45 * 60_000)
   expect(m.prompts.filter(p => p.startsWith('[agents-take-turns] This session has held'))).toHaveLength(1)
   await m.clock.advance(3 * 60_000)
@@ -202,7 +215,7 @@ test('iOS and Android share the machine: the third device waits until the first 
   expect(await call($, { action: 'acquire', resource: 'ios-simulator' })).toContain('queued, 0 ahead')
   m.as('a')
   await m.clock.advance(3 * 60_000 + 30_000)
-  expect(m.sent.map(s => [s.to, s.text.split(':')[0]])).toEqual([['"c"', 'GRANTED ios-simulator']])
+  expect(await m.toldTo('c')).toEqual(['[agents-take-turns] GRANTED ios-simulator'])
 })
 
 test('every change of the table holds the machine mutex and frees it', async ($, on) => {
@@ -257,8 +270,7 @@ test('with nothing defined, the second session queues for the simulator and is t
   expect((await boot()).deny).toContain('still queued')
   m.as('a')
   expect(await call($, { action: 'release', resource: 'ios-simulator', label: 'T1' })).toBe('ios-simulator released, granted to session-b (T2)')
-  expect(m.sent[0]?.text).toStartWith('GRANTED ios-simulator T2:')
-  m.as('b')
+  expect(await m.toldTo('b')).toEqual(['[agents-take-turns] GRANTED ios-simulator T2'])
   expect((await boot()).result).toBe('booted')
 })
 
